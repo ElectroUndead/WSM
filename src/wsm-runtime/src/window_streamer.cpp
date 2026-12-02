@@ -2,6 +2,8 @@
 #include "wsm/setup_assistant.hpp"
 #include "wsm/ssh_private_key.hpp"
 #include "wsm/qmp_unix.hpp"
+#include "wsm/rounded_corners.hpp"
+#include "wsm/wheel_scroll.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -826,44 +828,6 @@ bool WindowStreamer::lookup(uint64_t host_id, GuestWin& out) const {
 
 namespace {
 
-// Makes the runtime's flat desktop colour transparent inside a window's corner squares and
-// un-blends the anti-aliased edge, so the window keeps macOS's exact rounded shape on Windows.
-// Writes premultiplied BGRA (the swap chain is DXGI_ALPHA_MODE_PREMULTIPLIED).
-void cut_corners(uint8_t* px, int w, int h, const uint8_t key[3]) {
-    int R = std::min(40, std::min(w, h) / 3);
-    if (R < 4) return;
-    auto dist = [](const uint8_t* a, const uint8_t* k) {
-        int d0 = std::abs(a[0] - k[0]), d1 = std::abs(a[1] - k[1]), d2 = std::abs(a[2] - k[2]);
-        return std::max(d0, std::max(d1, d2));
-    };
-    const int cx[4] = {0, w - R, 0, w - R}, cy[4] = {0, 0, h - R, h - R};
-    for (int c = 0; c < 4; ++c) {
-        // Reference: the window's own colour just inside this corner.
-        int rx = (c & 1) ? w - R - 1 : R, ry = (c & 2) ? h - R - 1 : R;
-        const uint8_t* ref = px + (static_cast<size_t>(ry) * w + rx) * 4;
-        int D = dist(ref, key);
-        for (int y = cy[c]; y < cy[c] + R; ++y) {
-            uint8_t* p = px + (static_cast<size_t>(y) * w + cx[c]) * 4;
-            for (int x = 0; x < R; ++x, p += 4) {
-                int d = dist(p, key);
-                if (d >= D && D > 0) continue;               // window pixel
-                if (D < 24) { if (d <= 3) { p[0] = p[1] = p[2] = p[3] = 0; } continue; }
-                double a = static_cast<double>(d) / D;       // coverage of the window
-                if (a < 0.02) { p[0] = p[1] = p[2] = p[3] = 0; continue; }
-                for (int k = 0; k < 3; ++k) {
-                    double v = p[k] - (1.0 - a) * key[k];
-                    p[k] = static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
-                }
-                p[3] = static_cast<uint8_t>(a * 255.0 + 0.5);
-            }
-        }
-    }
-}
-
-} // namespace
-
-namespace {
-
 bool sock_read(SOCKET s, void* buf, size_t len) {
     auto* p = static_cast<char*>(buf);
     while (len) {
@@ -1020,7 +984,6 @@ void WindowStreamer::capture_loop() {
     // parts are filled from here, so another app's pixels can never get stuck in a window.
     std::map<uint32_t, std::vector<uint8_t>> clean;
     std::set<uint32_t> redo;                          // shown while unsettled: render again once settled
-    uint8_t key[3] = {22, 20, 18};                   // BGR of the backdrop colour
     int64_t last_full = 0;
     while (running_.load()) {
         std::vector<GuestWin> list;
@@ -1088,20 +1051,8 @@ void WindowStreamer::capture_loop() {
         { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
         double sx = static_cast<double>(fw) / sw, sy = static_cast<double>(fh) / sh;
 
-        // Desktop colour, read where no window is (screen corners below the menu bar).
-        {
-            const int pts[4][2] = {{4, 40}, {sw - 5, 40}, {4, sh - 5}, {sw - 5, sh - 5}};
-            for (auto& pt : pts) {
-                bool covered = false;
-                for (auto& g : list)
-                    covered |= pt[0] >= g.x && pt[0] < g.x + g.w && pt[1] >= g.y && pt[1] < g.y + g.h;
-                if (covered) continue;
-                const uint8_t* s = src + (static_cast<size_t>(pt[1] * sy) * fw + static_cast<size_t>(pt[0] * sx)) * bpp;
-                if (bpp == 4) { key[0] = s[0]; key[1] = s[1]; key[2] = s[2]; }
-                else { key[0] = s[2]; key[1] = s[1]; key[2] = s[0]; }
-                break;
-            }
-        }
+        // Desktop colour isn't needed any more: rounded corners measure themselves (see
+        // wsm/rounded_corners.hpp), so a photo for a desktop can't get the shape wrong.
 
         struct Out { uint32_t wid; int pw, ph, y0, y1; bool full; std::vector<uint8_t> px; };
         std::vector<Out> outs;
@@ -1190,7 +1141,7 @@ void WindowStreamer::capture_loop() {
         for (Out& o : outs) {
             const size_t stride = static_cast<size_t>(o.pw) * 4;
             for (size_t i = 3; i < o.px.size(); i += 4) o.px[i] = 255;
-            cut_corners(o.px.data(), o.pw, o.ph, key);
+            wsm::image::apply_rounded_corners(o.px.data(), o.pw, o.ph);
             // Only upload the rows that changed since the last frame of this window.
             auto& last = prev[o.wid];
             o.full = last.size() != o.px.size();
@@ -1319,13 +1270,23 @@ bool WindowStreamer::on_mouse_button(const proto::InputMouseButtonEvent& ev) {
 bool WindowStreamer::on_scroll(const proto::InputScrollEvent& ev) {
     GuestWin g;
     if (!lookup(ev.window_id, g)) return false;
-    int steps = static_cast<int>(ev.delta_y >= 0 ? ev.delta_y + 0.5f : -ev.delta_y + 0.5f);
-    if (steps < 1) steps = 1;
-    const char* b = ev.delta_y > 0 ? "wheel-up" : "wheel-down";
-    for (int i = 0; i < steps * 3; ++i) {
-        queue_events(std::string("E{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"") + b +
-                     "\"}},{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"" + b + "\"}}");
-    }
+    // A wheel message names the window, not a pointer position, so put the guest's pointer
+    // there first: macOS scrolls whatever sits under it.
+    queue_abs(g.x + ev.x, g.y + ev.y);
+    // One Windows notch is one macOS notch. Three per notch (the old path) is what made the
+    // wheel overshoot and jump; high-resolution wheels get their fractions carried over rather
+    // than each rounding up to a whole notch.
+    auto send = [this](int notches, const char* up, const char* down) {
+        if (notches == 0) return;
+        const char* b = notches > 0 ? up : down;
+        const int n = notches > 0 ? notches : -notches;
+        for (int i = 0; i < n; ++i) {
+            queue_events(std::string("E{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"") + b +
+                         "\"}},{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"" + b + "\"}}");
+        }
+    };
+    send(wsm::input::take_wheel_notches(scroll_remainder_y_, ev.delta_y), "wheel-up", "wheel-down");
+    send(wsm::input::take_wheel_notches(scroll_remainder_x_, ev.delta_x), "wheel-right", "wheel-left");
     return true;
 }
 
