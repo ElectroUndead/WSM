@@ -1,5 +1,9 @@
 #include "wsm/window_streamer.hpp"
+#include "wsm/crop_settle.hpp"
 #include "wsm/qmp_unix.hpp"
+#include "wsm/provisioner.hpp"
+#include "wsm/rounded_corners.hpp"
+#include "wsm/wheel_scroll.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -232,7 +236,7 @@ WindowStreamer::WindowStreamer(compositor::RootlessCompositor& compositor, std::
 WindowStreamer::~WindowStreamer() { stop(); }
 
 std::string WindowStreamer::ssh_base() const {
-    return "C:\\Windows\\System32\\OpenSSH\\ssh.exe -i " + quote_arg(root_ + "\\runtime\\config\\guest\\id_ed25519") +
+    return "C:\\Windows\\System32\\OpenSSH\\ssh.exe -i " + quote_arg(wsm::runtime::ssh_private_key_path(root_)) +
            " -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
            " -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 wsm@127.0.0.1 ";
 }
@@ -284,7 +288,7 @@ int WindowStreamer::guest_exec(const std::string& command, std::string* out, uin
 
 int WindowStreamer::scp(const std::string& from, const std::string& to, uint32_t timeout_ms) const {
     std::string cmd = "C:\\Windows\\System32\\OpenSSH\\scp.exe -q -i " +
-                      quote_arg(root_ + "\\runtime\\config\\guest\\id_ed25519") +
+                      quote_arg(wsm::runtime::ssh_private_key_path(root_)) +
                       " -P 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL"
                       " -o LogLevel=ERROR -o ConnectTimeout=10 " + quote_arg(from) + " " + quote_arg(to);
     Proc p;
@@ -470,13 +474,9 @@ void WindowStreamer::prewarm_apps() {
 void WindowStreamer::start() {
     if (running_.exchange(true)) return;
     std::filesystem::create_directories(root_ + "\\cache\\tmp");
-    // Windows OpenSSH ignores a private key that other accounts can read.
-    {
-        std::string key = root_ + "\\runtime\\config\\guest\\id_ed25519";
-        std::string cmd = "icacls.exe " + quote_arg(key) + " /inheritance:r /grant:r \"%USERNAME%:F\"";
-        Proc p;
-        if (spawn("cmd.exe /c " + cmd, p)) { WaitForSingleObject(p.process, 10000); close_proc(p); }
-    }
+    // Windows OpenSSH ignores a private key that other accounts can read; this hands back a
+    // protected copy when the install drive can't hold permissions itself (exFAT).
+    wsm::runtime::ssh_private_key_path(root_);
     watch_thread_ = std::thread(&WindowStreamer::watch_loop, this);
     capture_thread_ = std::thread(&WindowStreamer::capture_loop, this);
     vnc_thread_ = std::thread(&WindowStreamer::vnc_loop, this);
@@ -713,8 +713,12 @@ void WindowStreamer::apply_window_list(const std::string& list) {
         } else {
             GuestWin& g = it->second;
             bool moved = g.x != s.x || g.y != s.y || g.w != s.w || g.h != s.h;
+            const bool restacked = g.z != s.z;
             g.x = s.x; g.y = s.y; g.w = s.w; g.h = s.h; g.layer = s.layer; g.z = s.z;
-            if (moved) { g.last_hash = 0; g.changed_ms = now_ms(); sync_host_window(g); }
+            // A window that just moved or changed place in the stack is showing (or about to
+            // show) content its last frame doesn't have yet.
+            if (moved || restacked) { g.last_hash = 0; g.changed_ms = now_ms(); }
+            if (moved) sync_host_window(g);
         }
     }
 }
@@ -765,44 +769,6 @@ bool WindowStreamer::lookup(uint64_t host_id, GuestWin& out) const {
     out = it->second;
     return true;
 }
-
-namespace {
-
-// Makes the runtime's flat desktop colour transparent inside a window's corner squares and
-// un-blends the anti-aliased edge, so the window keeps macOS's exact rounded shape on Windows.
-// Writes premultiplied BGRA (the swap chain is DXGI_ALPHA_MODE_PREMULTIPLIED).
-void cut_corners(uint8_t* px, int w, int h, const uint8_t key[3]) {
-    int R = std::min(40, std::min(w, h) / 3);
-    if (R < 4) return;
-    auto dist = [](const uint8_t* a, const uint8_t* k) {
-        int d0 = std::abs(a[0] - k[0]), d1 = std::abs(a[1] - k[1]), d2 = std::abs(a[2] - k[2]);
-        return std::max(d0, std::max(d1, d2));
-    };
-    const int cx[4] = {0, w - R, 0, w - R}, cy[4] = {0, 0, h - R, h - R};
-    for (int c = 0; c < 4; ++c) {
-        // Reference: the window's own colour just inside this corner.
-        int rx = (c & 1) ? w - R - 1 : R, ry = (c & 2) ? h - R - 1 : R;
-        const uint8_t* ref = px + (static_cast<size_t>(ry) * w + rx) * 4;
-        int D = dist(ref, key);
-        for (int y = cy[c]; y < cy[c] + R; ++y) {
-            uint8_t* p = px + (static_cast<size_t>(y) * w + cx[c]) * 4;
-            for (int x = 0; x < R; ++x, p += 4) {
-                int d = dist(p, key);
-                if (d >= D && D > 0) continue;               // window pixel
-                if (D < 24) { if (d <= 3) { p[0] = p[1] = p[2] = p[3] = 0; } continue; }
-                double a = static_cast<double>(d) / D;       // coverage of the window
-                if (a < 0.02) { p[0] = p[1] = p[2] = p[3] = 0; continue; }
-                for (int k = 0; k < 3; ++k) {
-                    double v = p[k] - (1.0 - a) * key[k];
-                    p[k] = static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
-                }
-                p[3] = static_cast<uint8_t>(a * 255.0 + 0.5);
-            }
-        }
-    }
-}
-
-} // namespace
 
 namespace {
 
@@ -958,8 +924,8 @@ void WindowStreamer::capture_loop() {
     // Per window: pixels known to be its own (taken only while the stack was settled). Covered
     // parts are filled from here, so another app's pixels can never get stuck in a window.
     std::map<uint32_t, std::vector<uint8_t>> clean;
+    std::map<uint32_t, CropSettle> settle;            // when each window's crop last changed
     std::set<uint32_t> redo;                          // shown while unsettled: render again once settled
-    uint8_t key[3] = {22, 20, 18};                   // BGR of the backdrop colour
     int64_t last_full = 0;
     while (running_.load()) {
         std::vector<GuestWin> list;
@@ -971,6 +937,7 @@ void WindowStreamer::capture_loop() {
         for (auto it = prev.begin(); it != prev.end();) it = alive(it->first) ? std::next(it) : prev.erase(it);
         for (auto it = prev_geom.begin(); it != prev_geom.end();) it = alive(it->first) ? std::next(it) : prev_geom.erase(it);
         for (auto it = clean.begin(); it != clean.end();) it = alive(it->first) ? std::next(it) : clean.erase(it);
+        for (auto it = settle.begin(); it != settle.end();) it = alive(it->first) ? std::next(it) : settle.erase(it);
         const bool settled = now_ms() - stack_changed_ms_.load() > 250;
         {
             std::lock_guard<std::mutex> lk(frame_mu_);
@@ -1027,24 +994,13 @@ void WindowStreamer::capture_loop() {
         { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
         double sx = static_cast<double>(fw) / sw, sy = static_cast<double>(fh) / sh;
 
-        // Desktop colour, read where no window is (screen corners below the menu bar).
-        {
-            const int pts[4][2] = {{4, 40}, {sw - 5, 40}, {4, sh - 5}, {sw - 5, sh - 5}};
-            for (auto& pt : pts) {
-                bool covered = false;
-                for (auto& g : list)
-                    covered |= pt[0] >= g.x && pt[0] < g.x + g.w && pt[1] >= g.y && pt[1] < g.y + g.h;
-                if (covered) continue;
-                const uint8_t* s = src + (static_cast<size_t>(pt[1] * sy) * fw + static_cast<size_t>(pt[0] * sx)) * bpp;
-                if (bpp == 4) { key[0] = s[0]; key[1] = s[1]; key[2] = s[2]; }
-                else { key[0] = s[2]; key[1] = s[1]; key[2] = s[0]; }
-                break;
-            }
-        }
+        // Desktop colour isn't needed any more: rounded corners measure themselves (see
+        // wsm/rounded_corners.hpp), so a photo for a desktop can't get the shape wrong.
 
         struct Out { uint32_t wid; int pw, ph, y0, y1; bool full; std::vector<uint8_t> px; };
         std::vector<Out> outs;
         for (const GuestWin& g : list) {
+            const int64_t now = now_ms();
             int px = static_cast<int>(g.x * sx), py = static_cast<int>(g.y * sy);
             int pw = static_cast<int>(g.w * sx), ph = static_cast<int>(g.h * sy);
             if (px < 0) { pw += px; px = 0; }
@@ -1054,7 +1010,7 @@ void WindowStreamer::capture_loop() {
             if (pw <= 0 || ph <= 0) continue;
             // While a window is moving inside the runtime, its reported bounds trail the pixels;
             // presenting then would show the wrong area (flicker). Wait until it settles.
-            if (now_ms() - g.changed_ms < 120) continue;
+            if (now - g.changed_ms < 120) continue;
             auto geom = std::make_tuple(px, py, pw, ph);
             bool geom_changed = prev_geom[g.wid] != geom;
             // Nothing changed inside this window: no work at all.
@@ -1119,8 +1075,17 @@ void WindowStreamer::capture_loop() {
                         else for (size_t i = 0; i < n; i += 4) std::memcpy(d + i, fill, 4);
                     }
             }
-            if (settled) clean[g.wid] = o.px;     // the stack is settled: these pixels are its own
+            // The runtime paints a window before it reports it (up to ~100 ms: see crop_settle.hpp),
+            // so a crop taken right after a restack still shows whatever is now in front of this
+            // window, in areas the cover rects above don't know about yet. Baking that would store
+            // another app's pixels as this window's own, and the mask paints them back for as long
+            // as it stays covered. Hence: only a crop that has stopped changing is trusted.
+            const bool own_pixels = settle[g.wid].observe(o.px.data(), o.px.size(), now);
+            if (settled && own_pixels) clean[g.wid] = o.px;   // these pixels are its own
             else if (auto ci = clean.find(g.wid); ci != clean.end() && ci->second.size() != o.px.size()) clean.erase(ci);
+            // Come back for the clean copy once the pixels settle (the crop is only refreshed
+            // when something in it changes, so nothing else would).
+            if (!settled || !own_pixels) redo.insert(g.wid);
             prev_geom[g.wid] = geom;
             outs.push_back(std::move(o));
         }
@@ -1129,7 +1094,7 @@ void WindowStreamer::capture_loop() {
         for (Out& o : outs) {
             const size_t stride = static_cast<size_t>(o.pw) * 4;
             for (size_t i = 3; i < o.px.size(); i += 4) o.px[i] = 255;
-            cut_corners(o.px.data(), o.pw, o.ph, key);
+            wsm::image::apply_rounded_corners(o.px.data(), o.pw, o.ph);
             // Only upload the rows that changed since the last frame of this window.
             auto& last = prev[o.wid];
             o.full = last.size() != o.px.size();
@@ -1226,15 +1191,31 @@ void WindowStreamer::input_loop() {
         }
         if (batch.empty()) continue;
         // Collapse runs of pointer moves (prefix 'M') to the last one; keep everything else in order.
+        // Wheel notches (prefix 'W') are pulled out and sent one at a time: everything that arrives
+        // in one report is collapsed by the guest's tablet into a single scroll step, so notches put
+        // in the same command scroll far less than the same notches spread out, which is exactly the
+        // stutter a wheel spin used to hit. Spaced delivery gives macOS the steady stream a real
+        // wheel produces, and its own acceleration does the rest.
         std::string events;
+        std::vector<std::string> notches;
         for (size_t i = 0; i < batch.size(); ++i) {
             const std::string& e = batch[i];
+            if (e[0] == 'W') { notches.push_back(e.substr(1)); continue; }
             if (e[0] == 'M' && i + 1 < batch.size() && batch[i + 1][0] == 'M') continue;
             if (!events.empty()) events += ",";
             events += (e[0] == 'M' || e[0] == 'E') ? e.substr(1) : e;
         }
         std::string resp;
-        qmp.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + events + "]}}", resp, 1000);
+        if (!events.empty()) {
+            qmp.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + events + "]}}", resp, 1000);
+        }
+        // A long spin must not queue up behind its own pacing, so the gap shrinks as the backlog grows.
+        const DWORD gap = notches.size() > 24 ? 2 : 8;
+        for (size_t i = 0; i < notches.size() && running_.load(); ++i) {
+            resp.clear();
+            qmp.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + notches[i] + "]}}", resp, 1000);
+            if (i + 1 < notches.size()) Sleep(gap);
+        }
     }
 }
 
@@ -1258,13 +1239,23 @@ bool WindowStreamer::on_mouse_button(const proto::InputMouseButtonEvent& ev) {
 bool WindowStreamer::on_scroll(const proto::InputScrollEvent& ev) {
     GuestWin g;
     if (!lookup(ev.window_id, g)) return false;
-    int steps = static_cast<int>(ev.delta_y >= 0 ? ev.delta_y + 0.5f : -ev.delta_y + 0.5f);
-    if (steps < 1) steps = 1;
-    const char* b = ev.delta_y > 0 ? "wheel-up" : "wheel-down";
-    for (int i = 0; i < steps * 3; ++i) {
-        queue_events(std::string("E{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"") + b +
-                     "\"}},{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"" + b + "\"}}");
-    }
+    // A wheel message names the window, not a pointer position, so put the guest's pointer
+    // there first: macOS scrolls whatever sits under it.
+    queue_abs(g.x + ev.x, g.y + ev.y);
+    // One Windows notch is a detent, and each detent is worth a few guest notches (see
+    // wsm/wheel_scroll.hpp for why). Fractions from high-resolution wheels are carried over rather
+    // than every event rounding up to a whole detent.
+    auto send = [this](int detents, const char* up, const char* down) {
+        if (detents == 0) return;
+        const char* b = detents > 0 ? up : down;
+        const int n = (detents > 0 ? detents : -detents) * wsm::input::kNotchesPerDetent;
+        for (int i = 0; i < n; ++i) {
+            queue_events(std::string("W{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"") + b +
+                         "\"}},{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"" + b + "\"}}");
+        }
+    };
+    send(wsm::input::take_wheel_notches(scroll_remainder_y_, ev.delta_y), "wheel-up", "wheel-down");
+    send(wsm::input::take_wheel_notches(scroll_remainder_x_, ev.delta_x), "wheel-right", "wheel-left");
     return true;
 }
 

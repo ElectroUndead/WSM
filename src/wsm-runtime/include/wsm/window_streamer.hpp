@@ -180,6 +180,9 @@ private:
     std::mutex in_mu_;
     std::condition_variable in_cv_;
     std::deque<std::string> in_q_;
+    // Wheel movement that hasn't added up to a whole notch yet (see wsm/wheel_scroll.hpp).
+    float scroll_remainder_y_ = 0.0f;
+    float scroll_remainder_x_ = 0.0f;
 
     void* watch_proc_ = nullptr;  // HANDLE of the ssh process
     std::thread watch_thread_, capture_thread_, input_thread_;
