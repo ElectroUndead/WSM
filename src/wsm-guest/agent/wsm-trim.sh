@@ -110,6 +110,23 @@ defaults write com.apple.dock autohide-time-modifier -float 0
 defaults write com.apple.dock launchanim -bool false
 defaults write com.apple.dock mineffect -string scale
 sudo pmset -a displaysleep 0 sleep 0 disksleep 0 powernap 0 >/dev/null 2>&1
+# Displaysleep 0 is not enough: the screensaver is a second idle timer, and with no HID reaching
+# the guest it never resets either. It fired at ~20 minutes and left the lock screen up for good,
+# so every frame captured from then on was that screen (43 changed pixels per frame across
+# 3440x1440: the clock) and no app window was drawn. wsmd holds a caffeinate assertion for the
+# display itself; the screensaver is switched off here.
+defaults -currentHost write com.apple.screensaver idleTime -int 0
+defaults -currentHost write com.apple.screensaver askForPassword -int 0
+sudo defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLock -bool true
+# Do not touch autoLoginUserScreenLocked: writing it to false stops automatic login altogether on
+# 26.7.3 (measured: the guest boots to the login window with no user session, so nothing can be
+# captured at all), and leaving it unset is what a provisioned install already does.
+# And the first-run prompts ("Sign in to your Apple Account", Siri, privacy) answer themselves, so
+# no Setup Assistant sheet is left covering the desktop on a fresh install.
+for k in DidSeeAppleIDSetup DidSeeCloudSetup DidSeeSiriSetup DidSeePrivacy; do
+    defaults write com.apple.SetupAssistant "$k" -bool true
+    sudo defaults write "/Library/Preferences/com.apple.SetupAssistant" "$k" -bool true
+done
 # No startup chime when the runtime boots (OpenCore and macOS both honour StartupMute); app
 # sound is unaffected.
 sudo nvram StartupMute=%01 2>/dev/null

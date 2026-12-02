@@ -125,10 +125,16 @@ private:
     std::atomic<int64_t> last_input_ms_{0};
     // Diagnostics (ms): last screendump's duration, and input -> first presented change.
     std::atomic<int64_t> diag_dump_ms_{0}, diag_lat_ms_{0}, diag_cycle_ms_{0};
+    std::atomic<uint64_t> diag_caps_{0};          // screendumps taken (pipe or file)
+    std::atomic<bool> pipe_used_{false};          // the last screendump went through a named pipe
     std::atomic<bool> diag_wait_{false};
 public:
     std::string latency_json() const {
-        return "{\"dump_ms\":" + std::to_string(diag_dump_ms_.load()) + ",\"input_to_frame_ms\":" + std::to_string(diag_lat_ms_.load()) + ",\"cycle_ms\":" + std::to_string(diag_cycle_ms_.load()) + "}";
+        return "{\"dump_ms\":" + std::to_string(diag_dump_ms_.load()) +
+               ",\"input_to_frame_ms\":" + std::to_string(diag_lat_ms_.load()) +
+               ",\"cycle_ms\":" + std::to_string(diag_cycle_ms_.load()) +
+               ",\"captures\":" + std::to_string(diag_caps_.load()) +
+               ",\"pipe\":" + (pipe_used_.load() ? "true" : "false") + "}";
     }
 private:
     mutable std::atomic<int64_t> last_activity_ms_{0};

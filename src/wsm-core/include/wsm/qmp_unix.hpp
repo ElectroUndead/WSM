@@ -17,6 +17,17 @@ bool ascii_to_qmp_key(char c, QmpKeySpec& out);
 // Builds an input-send-event QMP command from (qcode, down) pairs.
 std::string build_input_key_event_cmd(const std::vector<std::pair<std::string, bool>>& events);
 
+// A P6 PPM in memory (QEMU screendumps): pixels point into the buffer that was parsed.
+struct PpmView {
+    const uint8_t* pixels = nullptr;
+    size_t pixel_bytes = 0;
+    int width = 0, height = 0;
+};
+
+// Parses a binary P6 PPM header (tolerating '#' comments) and locates its pixels.
+bool parse_ppm_p6(const uint8_t* data, size_t len, PpmView& out);
+bool parse_ppm_p6(const std::vector<uint8_t>& buf, PpmView& out);
+
 // Native Windows Winsock AF_UNIX QMP client for reims-ctl / QEMU unix: sockets.
 // Enables headless screendump capture, input-send-event injection, and VM control
 // directly inside WSM Manager without opening a separate Reims or QEMU window.
@@ -50,6 +61,12 @@ public:
 
     bool execute(const std::string& json_cmd, std::string& response, uint32_t timeout_ms = 3000);
     bool capture_screendump_ppm(const std::string& out_ppm_path, std::string& err);
+    // Same screendump, but QEMU writes it into a Windows named pipe instead of a file: no disk
+    // write, no fsync and no re-read, which took ~7 ms of every 1080p frame and ~18 ms of every
+    // 3440x1440 one. `buf` receives the raw P6 PPM (reused across calls), so its pixel bytes can
+    // be cropped straight from memory. Blocking; fails (and the caller falls back) if the runtime
+    // cannot open the pipe, e.g. an old QEMU without pipe support.
+    bool capture_screendump_pipe(std::vector<uint8_t>& buf, std::string& err, uint32_t timeout_ms = 5000);
     void close();
 
 private:

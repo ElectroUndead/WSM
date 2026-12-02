@@ -562,6 +562,14 @@ void WindowStreamer::watch_loop() {
                             // Avoid prewarming an app or cleaning up while its overlay is active.
                             while (running_.load() && (!setup_detection_known_.load() || setup_active_.load())) Sleep(500);
                             if (!running_.load()) return;
+                            // macOS turns its display off after a minute or so without input, and the
+                            // HID events WSM sends through QEMU don't reset that timer: from then on
+                            // every frame captured is black, at any resolution, until something else
+                            // asserts user activity (measured: IODisplayWrangler at power state 1,
+                            // frames all 0,0,0; caffeinate puts it back to 4 and the frames return).
+                            // Hold the assertion for as long as the runtime lives: -w 1 waits for
+                            // launchd, which never exits.
+                            quick("pgrep -x caffeinate >/dev/null || (nohup caffeinate -d -i -w 1 >/dev/null 2>&1 &)", nullptr, 5000);
                             // scp doesn't create folders, and cache cleanup inside macOS can remove it.
                             quick("mkdir -p ~/Library/Caches/WSM/icons ~/Library/Caches/WSM/inbox", nullptr, 15000);
                             if (copy_to_guest(root_ + "\\src\\wsm-guest\\agent\\wsm-trim.sh", "Library/Caches/WSM/wsm-trim.sh")) {
@@ -1013,7 +1021,8 @@ void WindowStreamer::capture_loop() {
     // Its own QMP connection, kept open (a new one per screendump cost a handshake per frame).
     const std::string vmd = root_ + "\\runtime\\reims-ctl\\vms\\wsm-default";
     wsm::core::QmpSession qmp(vmd + "\\wsm-cap.sock", vmd + "\\qmp.sock");
-    std::vector<uint8_t> shot, crop;                 // shot: screendump pixels (RGB)
+    std::vector<uint8_t> shot, crop, ppm_buf;        // screendump pixels (RGB) / crop target
+    int64_t pipe_retry_ms = 0;                       // pipe screendumps are retried after a failure
     std::map<uint32_t, std::vector<uint8_t>> prev;   // last presented pixels per window
     std::map<uint32_t, std::tuple<int, int, int, int>> prev_geom;
     // Per window: pixels known to be its own (taken only while the stack was settled). Covered
@@ -1068,19 +1077,45 @@ void WindowStreamer::capture_loop() {
         } else {
             std::string err;
             int64_t td = now_ms();
-            if (!qmp.capture_screendump_ppm(ppm_path_, err)) { Sleep(300); continue; }
+            bool have_shot = false;
+            // QEMU writes the screendump into a named pipe (see capture_screendump_pipe): no file,
+            // no fsync, no re-read, and the pixels are cropped straight out of memory. The file
+            // path stays for runtimes that can't write to a pipe, and is retried after a failure
+            // in case the runtime was restarted under an older profile.
+            if (now_ms() >= pipe_retry_ms) {
+                if (qmp.capture_screendump_pipe(ppm_buf, err)) {
+                    wsm::core::PpmView view;
+                    if (wsm::core::parse_ppm_p6(ppm_buf, view)) {
+                        src = view.pixels;
+                        fw = view.width;
+                        fh = view.height;
+                        bpp = 3;
+                        have_shot = true;
+                    }
+                    pipe_used_.store(have_shot);
+                } else {
+                    pipe_used_.store(false);
+                }
+                // One failure (an old runtime, a pipe that a late writer left behind) must not cost
+                // a 5 s stall on every frame: files for ten seconds, then try the pipe again.
+                if (!have_shot) pipe_retry_ms = now_ms() + 10000;
+            }
+            if (!have_shot) {
+                if (!qmp.capture_screendump_ppm(ppm_path_, err)) { Sleep(300); continue; }
+                std::ifstream f(ppm_path_, std::ios::binary);
+                if (!f) { Sleep(100); continue; }
+                std::string magic; int maxv = 0;
+                f >> magic >> fw >> fh >> maxv;
+                f.get();
+                if (magic != "P6" || fw <= 0 || fh <= 0) { Sleep(100); continue; }
+                shot.resize(static_cast<size_t>(fw) * fh * 3);
+                f.read(reinterpret_cast<char*>(shot.data()), static_cast<std::streamsize>(shot.size()));
+                if (!f) { Sleep(50); continue; }
+                src = shot.data();
+                bpp = 3;
+            }
             diag_dump_ms_.store(now_ms() - td);
-            std::ifstream f(ppm_path_, std::ios::binary);
-            if (!f) { Sleep(100); continue; }
-            std::string magic; int maxv = 0;
-            f >> magic >> fw >> fh >> maxv;
-            f.get();
-            if (magic != "P6" || fw <= 0 || fh <= 0) { Sleep(100); continue; }
-            shot.resize(static_cast<size_t>(fw) * fh * 3);
-            f.read(reinterpret_cast<char*>(shot.data()), static_cast<std::streamsize>(shot.size()));
-            if (!f) { Sleep(50); continue; }
-            src = shot.data();
-            bpp = 3;
+            diag_caps_.fetch_add(1);
             dx0 = 0; dy0 = 0; dx1 = fw; dy1 = fh;
         }
 
@@ -1235,9 +1270,9 @@ void WindowStreamer::capture_loop() {
             std::unique_lock<std::mutex> lk(cap_mu_);
             cap_cv_.wait_for(lk, std::chrono::milliseconds(250), [&] { return cap_kick_.exchange(false); });
         } else {
-            // Screendumps: as fast as they come while the user types or clicks; ~6 fps otherwise
-            // (only when VNC isn't available).
-            int64_t budget = typing ? 8 : 160;
+            // Screendumps: as fast as they come while the user types or clicks; ~30 fps when idle
+            // on the pipe path (a screendump costs ~10 ms there), ~6 fps without VNC or the pipe.
+            int64_t budget = typing ? 8 : (pipe_used_.load() ? 33 : 160);
             int64_t spent = now_ms() - t0;
             if (typing) diag_cycle_ms_.store(spent);
             if (spent < budget) {

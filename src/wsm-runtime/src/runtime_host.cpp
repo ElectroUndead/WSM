@@ -1,4 +1,5 @@
 #include "wsm/runtime_host.hpp"
+#include "wsm/host_probe.hpp"
 #include "wsm/qmp_unix.hpp"
 #include "wsm/qemu_extra_args.hpp"
 
@@ -142,16 +143,43 @@ void RuntimeHost::apply_profile() {
     // WHPX; boot 60 s -> 47 s). Tried once: "2-trial" until macOS is seen up on it
     // (confirm_disk_profile), "2-ahci" when it wasn't and SATA was put back.
     const std::string mark = vm_dir_ + "\\wsm-profile";
-    std::string all;
-    {
+    const auto read_toml = [this] {
         std::ifstream toml(vm_dir_ + "\\vm.toml");   // closed before reims-ctl rewrites it
-        all.assign(std::istreambuf_iterator<char>(toml), std::istreambuf_iterator<char>());
+        return std::string(std::istreambuf_iterator<char>(toml), std::istreambuf_iterator<char>());
+    };
+    std::string all = read_toml();
+    // Always, once installed: a display that reaches the whole screen. Without a window QEMU's
+    // "-display none" leaves reims-vgpu with one fixed mode, 1920x1080 at 60 Hz, and [display]
+    // resolution changes nothing the guest can see (measured: 3440x1440 in, 1920x1080 out), so a
+    // monitor at least that large is served by the device's own window instead: exactly the
+    // host's size, at the host screen's refresh rate. The device parks that window off-screen
+    // (measured at -32000,-32000: nothing appears on the desktop, no Apple logo at boot) and
+    // keeps drawing for QEMU with or without one, so frame capture is unaffected. A smaller
+    // monitor keeps the headless mode (see plan_guest_display).
+    if (std::filesystem::exists(root_ + "\\runtime\\config\\runtime-ready.json")) {
+        const wsm::core::GuestDisplayPlan plan = wsm::core::plan_guest_display(wsm::core::probe_primary_display());
+        const std::string res = std::to_string(plan.width) + "x" + std::to_string(plan.height);
+        if (all.find("resolution = \"" + res + "\"") == std::string::npos) {
+            reims("set " + vm_ + " --resolution " + res);   // where the window opens, which is the guest's mode
+            all = read_toml();
+        }
+        if (all.find("REIMS_VGPU_WINDOW = \"" + std::string(plan.windowed ? "1" : "0") + "\"") == std::string::npos) {
+            reims("set " + vm_ + " --env REIMS_VGPU_WINDOW=" + (plan.windowed ? "1" : "0"));
+            all = read_toml();
+        }
+        // A borderless window, or nothing reaches the screen: with [display] borderless false the
+        // guest reported 3440x1440 but the device's console (what QEMU's screendump reads) stayed
+        // black frame after frame, and only the borderless window drew. reims-ctl has --borderless
+        // for the property and the device also reads REIMS_VGPU_WINDOW_BORDERLESS, so set both.
+        if (plan.windowed) {
+            if (all.find("borderless = true") == std::string::npos) {
+                reims("set " + vm_ + " --borderless true");
+                all = read_toml();
+            }
+            if (all.find("REIMS_VGPU_WINDOW_BORDERLESS = \"1\"") == std::string::npos)
+                reims("set " + vm_ + " --env REIMS_VGPU_WINDOW_BORDERLESS=1");
+        }
     }
-    // Always, once installed: no window for macOS's screen (setup leaves it on; it showed the
-    // Apple logo and progress bar at every boot).
-    if (std::filesystem::exists(root_ + "\\runtime\\config\\runtime-ready.json") &&
-        all.find("REIMS_VGPU_WINDOW = \"0\"") == std::string::npos)
-        reims("set " + vm_ + " --env REIMS_VGPU_WINDOW=0");
     // WSM's QEMU options, checked against vm.toml itself (setup replaces the extra args, so a
     // marker file could claim options that are gone): frames pushed by QEMU's VNC server, zero
     // writes stored as nothing (so the image can shrink), and two QMP sockets of WSM's own,

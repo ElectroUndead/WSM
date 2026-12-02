@@ -4,6 +4,7 @@
 #include "wsm/services.hpp"
 #include "wsm/app_registry.hpp"
 #include "wsm/guest_bridge.hpp"
+#include "wsm/qmp_unix.hpp"
 #include "wsm/shell_integration.hpp"
 
 #include <winsock2.h>
@@ -180,6 +181,120 @@ int main() {
         WSM_CHECK(std::filesystem::file_size("F:\\WSM\\cache\\tmp\\test.ico") == 22 + 16);
     }
 
-    std::cout << "[test] ALL 8 CORE & INTEGRATION TESTS PASSED!\n";
+    std::cout << "[test] 9. P6 PPM screendump parser (pipe path)...\n";
+    {
+        // QEMU's exact header for a 3x2 screendump, body bytes chosen to include whitespace
+        // values (0x20, 0x0a) so an over-eager header parser would eat the first pixels.
+        const std::string ppm_hdr = "P6\n3 2\n255\n";
+        std::vector<uint8_t> buf(ppm_hdr.begin(), ppm_hdr.end());
+        const uint8_t body[18] = {0x20, 0x0a, 0x09, 0xff, 0x00, 0x0d,
+                                  0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+                                  0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0};
+        buf.insert(buf.end(), body, body + sizeof(body));
+        wsm::core::PpmView v{};
+        WSM_CHECK(wsm::core::parse_ppm_p6(buf, v));
+        WSM_CHECK(v.width == 3 && v.height == 2 && v.pixel_bytes == 18);
+        WSM_CHECK(v.pixels == buf.data() + ppm_hdr.size());
+        WSM_CHECK(std::memcmp(v.pixels, body, sizeof(body)) == 0);
+
+        // A comment line is legal in PPM and must be skipped.
+        const std::string commented = std::string("P6\n# written by qemu\n2 1\n255\n") +
+                                      std::string("\x01\x02\x03\x04\x05\x06");
+        std::vector<uint8_t> cbuf(commented.begin(), commented.end());
+        WSM_CHECK(wsm::core::parse_ppm_p6(cbuf, v));
+        WSM_CHECK(v.width == 2 && v.height == 1 && v.pixels[0] == 0x01 && v.pixels[5] == 0x06);
+
+        // Truncated body, wrong magic, and a non-P6 colour map are all rejected rather than
+        // cropped from whatever happens to follow in memory.
+        std::vector<uint8_t> short_buf(buf.begin(), buf.end() - 1);
+        WSM_CHECK(!wsm::core::parse_ppm_p6(short_buf, v));
+        std::vector<uint8_t> p3(buf);
+        p3[1] = '3';
+        WSM_CHECK(!wsm::core::parse_ppm_p6(p3, v));
+        std::vector<uint8_t> badmax(buf);
+        badmax[ppm_hdr.size() - 4] = '6';   // 255 -> 655, more than a byte per sample
+        WSM_CHECK(!wsm::core::parse_ppm_p6(badmax, v));
+        WSM_CHECK(!wsm::core::parse_ppm_p6(nullptr, 0, v));
+        WSM_CHECK(!wsm::core::parse_ppm_p6(std::vector<uint8_t>{'P', '6', '\n'}, v));
+    }
+
+    std::cout << "[test] 10. Guest display plan (host monitor -> reims-vgpu mode)...\n";
+    {
+        using wsm::core::HostDisplayInfo;
+        using wsm::core::plan_guest_display;
+        // This PC: 3440x1440 at 100% scaling, 164 Hz. The guest gets exactly that, through a window
+        // (the headless device is fixed at 1920x1080@60 and ignores [display] resolution).
+        HostDisplayInfo ultrawide{};
+        ultrawide.valid = true;
+        ultrawide.width_px = ultrawide.width_points = 3440;
+        ultrawide.height_px = ultrawide.height_points = 1440;
+        ultrawide.refresh_hz = 164;
+        auto p = plan_guest_display(ultrawide);
+        WSM_CHECK(p.windowed && p.width == 3440 && p.height == 1440 && p.host_refresh_hz == 164);
+
+        // A smaller monitor keeps today's headless 1920x1080@60 rather than shrinking the guest.
+        HostDisplayInfo laptop{};
+        laptop.valid = true;
+        laptop.width_px = laptop.width_points = 1440;
+        laptop.height_px = laptop.height_points = 900;
+        laptop.refresh_hz = 60;
+        p = plan_guest_display(laptop);
+        WSM_CHECK(!p.windowed && p.width == 1920 && p.height == 1080 && p.host_refresh_hz == 60);
+        // Taller but narrower (a portrait screen) is not a bigger mode either.
+        HostDisplayInfo portrait{};
+        portrait.valid = true;
+        portrait.width_px = portrait.width_points = 1200;
+        portrait.height_px = portrait.height_points = 1920;
+        p = plan_guest_display(portrait);
+        WSM_CHECK(!p.windowed && p.width == 1920 && p.height == 1080);
+        // Exactly the fixed mode at 60 Hz: nothing to gain from a window.
+        HostDisplayInfo same = ultrawide;
+        same.width_px = same.width_points = 1920;
+        same.height_px = same.height_points = 1080;
+        same.refresh_hz = 60;
+        p = plan_guest_display(same);
+        WSM_CHECK(!p.windowed && p.width == 1920 && p.height == 1080);
+        // ...but 1080p at 144 Hz is, because the fixed mode is 60 Hz.
+        same.refresh_hz = 144;
+        p = plan_guest_display(same);
+        WSM_CHECK(p.windowed && p.width == 1920 && p.height == 1080 && p.host_refresh_hz == 144);
+        // 1080p at 150% scaling is 1280x720 points: a window would shrink the guest, so headless.
+        HostDisplayInfo scaled{};
+        scaled.valid = true;
+        scaled.width_px = 1920; scaled.height_px = 1080;
+        scaled.width_points = 1280; scaled.height_points = 720;
+        scaled.dpi = 144;
+        p = plan_guest_display(scaled);
+        WSM_CHECK(!p.windowed && p.width == 1920 && p.height == 1080);
+        // 4K at 100% is served at its own size, with an even height for the mode.
+        HostDisplayInfo uhd{};
+        uhd.valid = true;
+        uhd.width_px = uhd.width_points = 3840;
+        uhd.height_px = uhd.height_points = 2161;
+        uhd.refresh_hz = 120;
+        p = plan_guest_display(uhd);
+        WSM_CHECK(p.windowed && p.width == 3840 && p.height == 2160 && p.host_refresh_hz == 120);
+        // No display at all (a session without a monitor) and absurd reports stay headless.
+        p = plan_guest_display(HostDisplayInfo{});
+        WSM_CHECK(!p.windowed && p.width == 1920 && p.height == 1080);
+        HostDisplayInfo bogus{};
+        bogus.valid = true;
+        bogus.width_px = bogus.width_points = 20000;
+        bogus.height_px = bogus.height_points = 12000;
+        p = plan_guest_display(bogus);
+        WSM_CHECK(!p.windowed && p.width == 1920 && p.height == 1080);
+        // The probe itself must agree with the machine it runs on about being usable at all.
+        const auto host = wsm::core::probe_primary_display();
+        WSM_CHECK(host.valid && host.width_px >= 1024 && host.height_px >= 720);
+        WSM_CHECK(host.dpi >= 96 && host.refresh_hz >= 24);
+        WSM_CHECK(host.width_points <= host.width_px && host.height_points <= host.height_px);
+        std::cout << "  host display " << host.width_px << "x" << host.height_px << " px, "
+                  << host.width_points << "x" << host.height_points << " points, " << host.refresh_hz
+                  << " Hz, " << host.dpi << " dpi -> guest " << plan_guest_display(host).width << "x"
+                  << plan_guest_display(host).height
+                  << (plan_guest_display(host).windowed ? " windowed" : " headless") << "\n";
+    }
+
+    std::cout << "[test] ALL 10 CORE & INTEGRATION TESTS PASSED!\n";
     return 0;
 }

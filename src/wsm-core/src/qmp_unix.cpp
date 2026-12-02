@@ -6,10 +6,12 @@
 #include <windows.h>
 
 #include <chrono>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <fstream>
 #include <sstream>
+#include <thread>
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -323,8 +325,61 @@ bool QmpUnixClient::type_ascii_text(const std::string& text, uint32_t hold_ms, u
     return true;
 }
 
-bool ppm_file_to_bmp_bytes(const std::string& ppm_path, std::vector<uint8_t>& out_bmp) {
-    std::ifstream f(ppm_path, std::ios::binary);
+namespace {
+// PPM header tokens are separated by any whitespace and may carry '#' comments.
+size_t ppm_token(const uint8_t* data, size_t len, size_t p, long& value) {
+    for (;;) {
+        while (p < len && (data[p] == ' ' || data[p] == '\t' || data[p] == '\r' || data[p] == '\n')) ++p;
+        if (p < len && data[p] == '#') {
+            while (p < len && data[p] != '\n') ++p;
+            continue;
+        }
+        break;
+    }
+    if (p >= len || data[p] < '0' || data[p] > '9') return p;
+    long acc = 0;
+    while (p < len && data[p] >= '0' && data[p] <= '9') {
+        acc = acc * 10 + (data[p] - '0');
+        if (acc > 100000) return p;   // not a resolution; stop before it overflows
+        ++p;
+    }
+    value = acc;
+    return p;
+}
+} // namespace
+
+bool parse_ppm_p6(const uint8_t* data, size_t len, PpmView& out) {
+    out = {};
+    if (data == nullptr || len < 8) return false;
+    if (data[0] != 'P' || data[1] != '6') return false;
+    const uint8_t sep = data[2];
+    if (sep != ' ' && sep != '\t' && sep != '\r' && sep != '\n') return false;
+    size_t p = 3;
+    long w = 0, h = 0, maxval = 0;
+    p = ppm_token(data, len, p, w);
+    p = ppm_token(data, len, p, h);
+    p = ppm_token(data, len, p, maxval);
+    if (w <= 0 || h <= 0 || maxval <= 0 || maxval > 255) return false;
+    // Exactly one whitespace byte separates the header from the pixels (it can be 0x20/0x0a,
+    // which is also a valid first pixel value, so only one is consumed).
+    if (p >= len) return false;
+    const uint8_t end = data[p];
+    if (end != ' ' && end != '\t' && end != '\r' && end != '\n') return false;
+    ++p;
+    const size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+    if (len - p < need) return false;
+    out.pixels = data + p;
+    out.pixel_bytes = need;
+    out.width = static_cast<int>(w);
+    out.height = static_cast<int>(h);
+    return true;
+}
+
+bool parse_ppm_p6(const std::vector<uint8_t>& buf, PpmView& out) {
+    return parse_ppm_p6(buf.data(), buf.size(), out);
+}
+
+bool ppm_file_to_bmp_bytes(const std::string& ppm_path, std::vector<uint8_t>& out_bmp) {    std::ifstream f(ppm_path, std::ios::binary);
     if (!f) return false;
 
     std::string magic;
@@ -489,6 +544,64 @@ bool QmpSession::capture_screendump_ppm(const std::string& out_ppm_path, std::st
     if (!execute("{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"" + escaped +
                  "\",\"device\":\"gfx\",\"head\":0,\"format\":\"ppm\"}}", resp, 5000)) {
         err = resp.empty() ? "QMP screendump failed" : resp;
+        return false;
+    }
+    return true;
+}
+
+bool QmpSession::capture_screendump_pipe(std::vector<uint8_t>& buf, std::string& err, uint32_t timeout_ms) {
+    // A fresh pipe per frame: the instance must exist before QEMU opens it, and the name has to be
+    // unused afterwards, since a writer that arrived late would otherwise hit a stale instance.
+    static std::atomic<uint32_t> seq{0};
+    const std::string name = "\\\\.\\pipe\\wsm-cap-" + std::to_string(GetCurrentProcessId()) + "-" +
+                             std::to_string(seq.fetch_add(1));
+    HANDLE h = CreateNamedPipeA(name.c_str(), PIPE_ACCESS_INBOUND,
+                                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1,
+                                1u << 20, 1u << 20, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = "named pipe for the screendump could not be created";
+        return false;
+    }
+
+    buf.clear();
+    std::atomic<bool> done{false};
+    // QEMU's write is bigger than the pipe buffer, so it blocks until this reader drains it: the
+    // read has to happen while the QMP command is still running, not after it returns.
+    std::thread reader([&] {
+        ConnectNamedPipe(h, nullptr);   // returns once QEMU opens the pipe
+        uint8_t tmp[1 << 16];
+        for (;;) {
+            DWORD got = 0;
+            if (!ReadFile(h, tmp, sizeof(tmp), &got, nullptr) || got == 0) break;
+            buf.insert(buf.end(), tmp, tmp + got);
+        }
+        done.store(true);
+    });
+
+    std::string escaped;
+    for (char c : name) escaped.push_back(c == '\\' ? '/' : c);
+    std::string resp;
+    const bool sent = execute("{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"" + escaped +
+                              "\",\"device\":\"gfx\",\"head\":0,\"format\":\"ppm\"}}", resp, timeout_ms);
+    for (uint32_t waited = 0; !done.load() && waited < timeout_ms; waited += 1) Sleep(1);
+
+    if (!done.load()) {
+        // QEMU never opened or never closed the pipe (an error path, usually): closing the handle
+        // aborts the blocked read so the reader thread can finish instead of hanging.
+        CloseHandle(h);
+        h = INVALID_HANDLE_VALUE;
+        reader.join();
+        err = sent ? "screendump did not finish writing to the pipe" : "QMP screendump timed out";
+        return false;
+    }
+    reader.join();
+    CloseHandle(h);
+    if (!sent) {
+        err = resp.empty() ? "QMP screendump failed" : resp;
+        return false;
+    }
+    if (buf.empty()) {
+        err = "screendump wrote nothing to the pipe";
         return false;
     }
     return true;
