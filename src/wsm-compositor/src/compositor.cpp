@@ -401,10 +401,23 @@ struct RootlessCompositor::Impl {
                 }
                 return 0;
             case WM_MOUSEWHEEL:
+            case WM_MOUSEHWHEEL:
                 if (self->callbacks.on_scroll) {
                     proto::InputScrollEvent ev{};
                     ev.window_id = wid;
-                    ev.delta_y = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / static_cast<float>(WHEEL_DELTA);
+                    // Wheel messages carry screen coordinates; the rest of the input path works in
+                    // window ones. The streamer moves the guest pointer here so the wheel lands on
+                    // the window under it.
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    ScreenToClient(hwnd, &pt);
+                    ev.x = pt.x;
+                    ev.y = pt.y;
+                    const float notches = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) /
+                                          static_cast<float>(WHEEL_DELTA);
+                    // Positive is up on a vertical wheel, right on a horizontal one, which is the
+                    // sign the guest wants and the sign Windows users expect.
+                    if (msg == WM_MOUSEWHEEL) ev.delta_y = notches;
+                    else ev.delta_x = notches;
                     ev.modifiers = current_modifiers();
                     self->callbacks.on_scroll(ev);
                 }

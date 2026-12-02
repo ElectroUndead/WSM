@@ -132,6 +132,9 @@ defaults write "$H/Library/Preferences/com.apple.dock" launchanim -bool false
 defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceMotion -bool true
 defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceTransparency -bool true
 defaults write "$H/Library/Preferences/NSGlobalDomain" NSAutomaticWindowAnimationsEnabled -bool false
+# Windows-direction scrolling: wheel down moves the page down. macOS calls this the
+# non-natural direction and the user can still flip it in System Settings.
+defaults write "$H/Library/Preferences/.GlobalPreferences" com.apple.swipescrolldirection -bool false
 defaults write "$H/Library/Preferences/com.apple.loginwindow" TALLogoutSavesState -bool false
 touch "$H/.hushlogin"
 # Spotlight indexing off for the system volume (index lives on Data).
