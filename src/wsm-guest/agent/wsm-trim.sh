@@ -99,6 +99,19 @@ defaults write com.apple.dock autohide -bool true
 defaults write com.apple.dock launchanim -bool false
 defaults write com.apple.dock mineffect -string scale
 sudo pmset -a displaysleep 0 sleep 0 disksleep 0 powernap 0 >/dev/null 2>&1
+# The screensaver is a second, separate idle timer: with no HID reaching macOS it fired at ~20
+# minutes and left the lock screen up for good. Every frame captured from then on was that screen
+# (43 changed pixels per frame across 3440x1440, the clock) and no app window was drawn at all.
+# wsmd holds a caffeinate assertion for display sleep; the screensaver needs its own switch.
+defaults -currentHost write com.apple.screensaver idleTime -int 0
+sudo defaults write com.apple.screensaver askForPassword -int 0
+# Automatic login also came up locked (loginwindow's autoLoginUserScreenLocked), so the runtime
+# booted to the lock screen: no app window was ever drawn and every captured frame was that clock.
+sudo defaults write /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked -bool false
+sudo defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLock -bool true
+# The first-run sheet ("Sign in to your Apple Account") covers the whole screen with a Setup
+# Assistant window, which WSM hides as macOS's own overlay: the desktop behind it never draws.
+for k in DidSeeAppleIDSetup DidSeeCloudSetup DidSeeSiriSetup DidSeePrivacy; do sudo defaults write com.apple.SetupAssistant "$k" -bool true; done
 # No startup chime when the runtime boots (OpenCore and macOS both honour StartupMute); app
 # sound is unaffected.
 sudo nvram StartupMute=%01 2>/dev/null

@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <WinHvPlatform.h>
 #include <dxgi1_6.h>
+#include <shellscalingapi.h>
 #include <wrl/client.h>
 
 #include <cstring>
@@ -11,6 +12,7 @@
 
 #pragma comment(lib, "WinHvPlatform.lib")
 #pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "Shcore.lib")
 
 namespace wsm::core {
 
@@ -306,6 +308,52 @@ GpuAdapterInfo probe_primary_gpu() {
     return info;
 }
 
+HostDisplayInfo probe_primary_display() {
+    HostDisplayInfo d;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm)) return d;
+    d.width_px = dm.dmPelsWidth;
+    d.height_px = dm.dmPelsHeight;
+    d.refresh_hz = dm.dmDisplayFrequency > 1 ? dm.dmDisplayFrequency : 60;   // 0 and 1 both mean "hardware default"
+    // Windows and SDL size windows in points, where a point is a pixel at 100% scaling: a
+    // 3440x1440 monitor at 125% takes a 2752x1152 window. wsmd has no DPI manifest, so Windows
+    // treats it as DPI-unaware and GetDpiForMonitor answers with the system DPI, which is the
+    // scaling the primary monitor set at logon: right for this question, and never below 96.
+    UINT dpi = 96;
+    POINT origin{0, 0};
+    HMONITOR mon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    if (mon) {
+        UINT dx = 0, dy = 0;
+        if (SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx >= 96) dpi = dx;
+    }
+    d.dpi = dpi;
+    d.width_points = d.width_px * 96 / dpi;
+    d.height_points = d.height_px * 96 / dpi;
+    d.valid = d.width_points > 0 && d.height_points > 0;
+    return d;
+}
+
+GuestDisplayPlan plan_guest_display(const HostDisplayInfo& display) {
+    GuestDisplayPlan plan;   // the headless mode: 1920x1080 at 60 Hz, whatever the host has
+    if (!display.valid) return plan;
+    // Never shrink the guest: a monitor narrower or shorter than the fixed mode keeps the fixed
+    // mode (a 1600x1200 screen is better served by 1920x1080 than by its own, lower, size).
+    if (display.width_points < plan.width || display.height_points < plan.height) return plan;
+    // A window is worth it when the host can do something the fixed mode cannot: more pixels, or
+    // more than 60 frames a second.
+    if (display.width_points == plan.width && display.height_points == plan.height && display.refresh_hz <= 60)
+        return plan;
+    // A nonsense report (a broken driver, a virtual desktop) is not worth a frame the host
+    // cannot capture: 8192 px wide is already 32 MB of RGB per screendump.
+    if (display.width_points > 8192 || display.height_points > 8192) return plan;
+    plan.width = display.width_points;
+    plan.height = display.height_points & ~1u;   // display modes are even-height
+    plan.windowed = true;
+    plan.host_refresh_hz = display.refresh_hz;
+    return plan;
+}
+
 HostSystemReport probe_host_system(const std::string& wsm_root) {
     HostSystemReport r{};
     r.os_version = read_os_version();
@@ -330,10 +378,12 @@ HostSystemReport probe_host_system(const std::string& wsm_root) {
 
     r.whpx = probe_whpx(true);
     r.primary_gpu = probe_primary_gpu();
+    r.primary_display = probe_primary_display();
     return r;
 }
 
 std::string host_report_to_json(const HostSystemReport& r) {
+    const GuestDisplayPlan plan = plan_guest_display(r.primary_display);
     std::ostringstream oss;
     oss << "{\n"
         << "  \"os_version\": \"" << json_escape(r.os_version) << "\",\n"
@@ -363,6 +413,17 @@ std::string host_report_to_json(const HostSystemReport& r) {
                                     << r.primary_gpu.vulkan_api_patch << "\",\n"
         << "    \"ext_external_memory_win32\": " << (r.primary_gpu.ext_external_memory_win32 ? "true" : "false") << ",\n"
         << "    \"ext_external_semaphore_win32\": " << (r.primary_gpu.ext_external_semaphore_win32 ? "true" : "false") << "\n"
+        << "  },\n"
+        << "  \"display\": {\n"
+        << "    \"width\": " << r.primary_display.width_px << ",\n"
+        << "    \"height\": " << r.primary_display.height_px << ",\n"
+        << "    \"width_points\": " << r.primary_display.width_points << ",\n"
+        << "    \"height_points\": " << r.primary_display.height_points << ",\n"
+        << "    \"refresh_hz\": " << r.primary_display.refresh_hz << ",\n"
+        << "    \"dpi\": " << r.primary_display.dpi << ",\n"
+        << "    \"guest_width\": " << plan.width << ",\n"
+        << "    \"guest_height\": " << plan.height << ",\n"
+        << "    \"windowed\": " << (plan.windowed ? "true" : "false") << "\n"
         << "  }\n"
         << "}";
     return oss.str();
