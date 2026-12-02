@@ -101,4 +101,28 @@ private:
 
 const char* prov_state_name(ProvState s);
 
+enum class FirstBootAction { Wait, StartVm, ForceRestartVm, CheckScreen, Ready };
+
+struct FirstBootWaitState {
+    uint64_t start_bytes = 0;
+    uint64_t quiet_anchor_bytes = 0;
+    int64_t quiet_since_s = 0;
+    int64_t black_since_s = -1;
+    int qmp_down_ticks = 0;
+    bool initialized = false;
+};
+
+struct FirstBootTickResult {
+    FirstBootAction action = FirstBootAction::Wait;
+    double min_percent = 58.0;
+};
+
+// Pure state transition for one tick of Provisioner::step_wait_first_boot().
+FirstBootTickResult evaluate_first_boot_tick(FirstBootWaitState& state,
+                                             int64_t now_s,
+                                             bool vm_up,
+                                             uint64_t disk_bytes,
+                                             double screen_lit_fraction,
+                                             bool screen_checked);
+
 } // namespace wsm::runtime

@@ -6,6 +6,7 @@
 #include "wsm/guest_bridge.hpp"
 #include "wsm/shell_integration.hpp"
 #include "wsm/qmp_unix.hpp"
+#include "wsm/provisioner.hpp"
 
 #include <winsock2.h>
 #include <afunix.h>
@@ -285,6 +286,66 @@ int main() {
         }
     }
 
-    std::cout << "[test] ALL 9 CORE & INTEGRATION TESTS PASSED!\n";
+    std::cout << "[test] 10. Provisioner step_wait_first_boot recovery & quiet-disk tolerances...\n";
+    {
+        using wsm::runtime::FirstBootAction;
+        using wsm::runtime::FirstBootWaitState;
+        using wsm::runtime::evaluate_first_boot_tick;
+
+        const uint64_t GB = 1024ull * 1024 * 1024;
+        const uint64_t MB = 1024ull * 1024;
+        const uint64_t base_disk = 35ull * GB;
+
+        // 1) Wedged VM: first !vm_up asks to StartVm, second consecutive !vm_up triggers ForceRestartVm.
+        {
+            FirstBootWaitState st;
+            WSM_CHECK(evaluate_first_boot_tick(st, 0, true, base_disk, -1.0, false).action == FirstBootAction::Wait);
+            WSM_CHECK(evaluate_first_boot_tick(st, 20, false, base_disk, -1.0, false).action == FirstBootAction::StartVm);
+            WSM_CHECK(evaluate_first_boot_tick(st, 40, false, base_disk, -1.0, false).action == FirstBootAction::ForceRestartVm);
+            // Transient QMP hiccup resets once VM answers again.
+            WSM_CHECK(evaluate_first_boot_tick(st, 60, false, base_disk, -1.0, false).action == FirstBootAction::StartVm);
+            WSM_CHECK(evaluate_first_boot_tick(st, 80, true, base_disk, -1.0, false).action == FirstBootAction::Wait);
+            WSM_CHECK(evaluate_first_boot_tick(st, 100, false, base_disk, -1.0, false).action == FirstBootAction::StartVm);
+        }
+
+        // 2) Small idle disk writes (< 4 MiB) do not reset quiet_since; large writes (>= 4 MiB) do.
+        {
+            FirstBootWaitState st;
+            evaluate_first_boot_tick(st, 0, true, base_disk, -1.0, false);
+            uint64_t installed = base_disk + 14ull * GB;
+            // Large install write resets quiet_since to t=100.
+            auto r1 = evaluate_first_boot_tick(st, 100, true, installed, -1.0, false);
+            WSM_CHECK(r1.action == FirstBootAction::Wait);
+            WSM_CHECK(r1.min_percent >= 91.9);
+
+            // Simulate Setup Assistant idle writes (+192 KiB every 60s) for > 240s: must still ask CheckScreen.
+            WSM_CHECK(evaluate_first_boot_tick(st, 160, true, installed + 192 * 1024, -1.0, false).action == FirstBootAction::Wait);
+            WSM_CHECK(evaluate_first_boot_tick(st, 220, true, installed + 384 * 1024, -1.0, false).action == FirstBootAction::Wait);
+            WSM_CHECK(evaluate_first_boot_tick(st, 350, true, installed + 576 * 1024, -1.0, false).action == FirstBootAction::CheckScreen);
+            // Screen woke to Setup Assistant (0.96 nonblack) -> Ready.
+            WSM_CHECK(evaluate_first_boot_tick(st, 351, true, installed + 576 * 1024, 0.96, true).action == FirstBootAction::Ready);
+
+            // A >= 4 MiB write resets quiet_since.
+            WSM_CHECK(evaluate_first_boot_tick(st, 360, true, installed + 5ull * MB, -1.0, false).action == FirstBootAction::Wait);
+            WSM_CHECK(evaluate_first_boot_tick(st, 420, true, installed + 5ull * MB, -1.0, false).action == FirstBootAction::Wait);
+        }
+
+        // 3) Persistent black screen after disk settled triggers ForceRestartVm after 300s.
+        {
+            FirstBootWaitState st;
+            evaluate_first_boot_tick(st, 0, true, base_disk, -1.0, false);
+            uint64_t installed = base_disk + 10ull * GB;
+            WSM_CHECK(evaluate_first_boot_tick(st, 20, true, installed, -1.0, false).action == FirstBootAction::Wait);
+            // At t=261 (quiet > 240s): CheckScreen -> 0.0 -> Wait (starts black_since_s=261).
+            WSM_CHECK(evaluate_first_boot_tick(st, 261, true, installed, -1.0, false).action == FirstBootAction::CheckScreen);
+            WSM_CHECK(evaluate_first_boot_tick(st, 262, true, installed, 0.0, true).action == FirstBootAction::Wait);
+            // Still black at t=500 (< 300s black) -> Wait.
+            WSM_CHECK(evaluate_first_boot_tick(st, 500, true, installed, 0.0, true).action == FirstBootAction::Wait);
+            // Still black at t=562 (>= 300s black) -> ForceRestartVm.
+            WSM_CHECK(evaluate_first_boot_tick(st, 562, true, installed, 0.0, true).action == FirstBootAction::ForceRestartVm);
+        }
+    }
+
+    std::cout << "[test] ALL 10 CORE & INTEGRATION TESTS PASSED!\n";
     return 0;
 }

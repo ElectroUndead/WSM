@@ -381,28 +381,127 @@ bool Provisioner::step_install() {
     return true;
 }
 
+FirstBootTickResult evaluate_first_boot_tick(FirstBootWaitState& state,
+                                             int64_t now_s,
+                                             bool vm_up,
+                                             uint64_t disk_bytes,
+                                             double screen_lit_fraction,
+                                             bool screen_checked) {
+    constexpr uint64_t kQuietGrowthTolerance = 4ull * 1024 * 1024;
+    constexpr uint64_t kMinInstallGrowthBytes = 6ull * 1024 * 1024 * 1024;
+    constexpr int64_t kQuietSettleSeconds = 240;
+    constexpr int64_t kBlackRestartSeconds = 300;
+
+    if (!state.initialized) {
+        state.start_bytes = disk_bytes;
+        state.quiet_anchor_bytes = disk_bytes;
+        state.quiet_since_s = now_s;
+        state.initialized = true;
+    }
+
+    const uint64_t grown_bytes = disk_bytes > state.start_bytes ? disk_bytes - state.start_bytes : 0;
+    const double grown = static_cast<double>(grown_bytes) / (14.0 * 1024 * 1024 * 1024);
+    const double min_pct = std::min(92.0, 58.0 + grown * 34.0);
+
+    if (!vm_up) {
+        ++state.qmp_down_ticks;
+        state.black_since_s = -1;
+        if (state.qmp_down_ticks >= 2) {
+            state.qmp_down_ticks = 0;
+            state.quiet_anchor_bytes = disk_bytes;
+            state.quiet_since_s = now_s;
+            return {FirstBootAction::ForceRestartVm, min_pct};
+        }
+        return {FirstBootAction::StartVm, min_pct};
+    }
+
+    state.qmp_down_ticks = 0;
+    if (disk_bytes < state.quiet_anchor_bytes || disk_bytes - state.quiet_anchor_bytes >= kQuietGrowthTolerance) {
+        state.quiet_anchor_bytes = disk_bytes;
+        state.quiet_since_s = now_s;
+        state.black_since_s = -1;
+    }
+
+    const int64_t quiet_s = now_s - state.quiet_since_s;
+    if (grown_bytes > kMinInstallGrowthBytes && quiet_s > kQuietSettleSeconds) {
+        if (!screen_checked) {
+            return {FirstBootAction::CheckScreen, min_pct};
+        }
+        if (screen_lit_fraction > 0.05) {
+            return {FirstBootAction::Ready, min_pct};
+        }
+        if (state.black_since_s < 0) {
+            state.black_since_s = now_s;
+        } else if (now_s - state.black_since_s >= kBlackRestartSeconds) {
+            state.black_since_s = -1;
+            state.quiet_anchor_bytes = disk_bytes;
+            state.quiet_since_s = now_s;
+            return {FirstBootAction::ForceRestartVm, min_pct};
+        }
+    } else {
+        state.black_since_s = -1;
+    }
+
+    return {FirstBootAction::Wait, min_pct};
+}
+
 bool Provisioner::step_wait_first_boot() {
     // startosinstall prepares, then restarts into the installer, which restarts several more
     // times. Progress is tracked by the disk's growth; completion is the first macOS boot that
     // stays up with the disk quiet.
-    uint64_t start = disk_bytes(), last = start;
-    auto quiet_since = std::chrono::steady_clock::now();
-    for (int t = 0; t < 4 * 3600; t += 20) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsed_s = [&] {
+        return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
+    };
+    FirstBootWaitState st;
+    evaluate_first_boot_tick(st, 0, true, disk_bytes(), -1.0, false);
+
+    while (elapsed_s() < 4 * 3600) {
         Sleep(20000);
-        if (!vm_running()) {  // the guest powered off rather than restarting: start it again
-            log("runtime stopped during install; starting it again");
-            reims("start wsm-default");
-            continue;
-        }
-        uint64_t now = disk_bytes();
-        double grown = static_cast<double>(now - start) / (14.0 * 1024 * 1024 * 1024);
+        const int64_t now_s = elapsed_s();
+        const bool up = vm_running();
+        const uint64_t now_bytes = disk_bytes();
+        auto res = evaluate_first_boot_tick(st, now_s, up, now_bytes, -1.0, false);
         {
             std::lock_guard<std::mutex> l(mu_);
-            snap_.percent = std::max(snap_.percent, std::min(92.0, 58 + grown * 34));
+            snap_.percent = std::max(snap_.percent, res.min_percent);
         }
-        if (now != last) { last = now; quiet_since = std::chrono::steady_clock::now(); }
-        auto quiet = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - quiet_since).count();
-        if (now - start > 6ull * 1024 * 1024 * 1024 && quiet > 240 && screen_fraction_nonblack() > 0.05) return true;
+
+        if (res.action == FirstBootAction::StartVm) {
+            log("runtime stopped during install; starting it again");
+            if (reims("start " + vm_) == 0) {
+                st.qmp_down_ticks = 0;
+            } else {
+                log("start failed while VM appears down; will force-restart if QMP stays unresponsive");
+            }
+            continue;
+        }
+        if (res.action == FirstBootAction::ForceRestartVm) {
+            log("VM unresponsive during install; force-restarting " + vm_);
+            if (!restart_vm()) log("force-restart failed; continuing to wait");
+            continue;
+        }
+        if (res.action == FirstBootAction::CheckScreen) {
+            double lit = screen_fraction_nonblack();
+            if (lit >= 0.0 && lit <= 0.05) {
+                // macOS Setup Assistant turns off the virtual display after a few minutes of idle.
+                log("screen dark after disk settled (lit=" + std::to_string(lit) + "); sending wake key");
+                wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").send_key_qcode("shift");
+                Sleep(1500);
+                lit = screen_fraction_nonblack();
+            } else if (lit < 0.0) {
+                log("screendump failed during first-boot check");
+            }
+            auto checked = evaluate_first_boot_tick(st, elapsed_s(), true, now_bytes, lit, true);
+            if (checked.action == FirstBootAction::Ready) {
+                log("first-boot UI detected (lit=" + std::to_string(lit) + ")");
+                return true;
+            }
+            if (checked.action == FirstBootAction::ForceRestartVm) {
+                log("screen stayed dark/unreadable after disk settled; force-restarting " + vm_);
+                if (!restart_vm()) log("force-restart failed; continuing to wait");
+            }
+        }
     }
     fail("Installing macOS took longer than 4 hours and was stopped.");
     return false;
