@@ -234,16 +234,19 @@ int main() {
         bool partial = false;
         for (int t = 0; t < 24; ++t) partial |= alpha_at(t, t) > 8 && alpha_at(t, t) < 248;
         WSM_CHECK(partial);
-        // The middle of the edge pixel is window colour, premultiplied: no grey desktop left in it.
-        int mid_x = -1, mid_y = -1;
-        for (int t = 0; t < 24 && mid_x < 0; ++t)
-            for (int d = -1; d <= 1; ++d) {
-                const int a = alpha_at(t, t + d);
-                if (a > 64 && a < 200) { mid_x = t; mid_y = t + d; break; }
+        // Every pixel on the edge is the window's own colour, premultiplied: no desktop grey is left
+        // mixed in anywhere along the arc.
+        int edge_pixels = 0;
+        for (int y = 0; y < 24; ++y)
+            for (int x = 0; x < 24; ++x) {
+                const uint8_t* p = px.data() + (static_cast<size_t>(y) * w + x) * 4;
+                if (p[3] == 0 || p[3] == 255) continue;
+                ++edge_pixels;
+                for (int k = 0; k < 3; ++k) {
+                    WSM_CHECK(std::abs(static_cast<int>(p[k]) - static_cast<int>(window[k] * p[3] / 255.0)) <= 3);
+                }
             }
-        WSM_CHECK(mid_x >= 0);
-        const uint8_t* edge = px.data() + (static_cast<size_t>(mid_y) * w + mid_x) * 4;
-        WSM_CHECK(std::abs(static_cast<int>(edge[0]) - static_cast<int>(window[0] * edge[3] / 255.0)) <= 3);
+        WSM_CHECK(edge_pixels > 8);
         // Deep inside nothing changed: still opaque window.
         WSM_CHECK(alpha_at(w / 2, h / 2) == 255);
 
