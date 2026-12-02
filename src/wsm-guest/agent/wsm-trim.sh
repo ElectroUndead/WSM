@@ -114,9 +114,13 @@ sudo pmset -a displaysleep 0 sleep 0 disksleep 0 powernap 0 >/dev/null 2>&1
 # the guest it never resets either. It fired at ~20 minutes and left the lock screen up for good,
 # so every frame captured from then on was that screen (43 changed pixels per frame across
 # 3440x1440: the clock) and no app window was drawn. wsmd holds a caffeinate assertion for the
-# display itself; the screensaver is switched off here.
+# display itself; the screensaver is switched off here, in the per-host domain macOS keeps those
+# settings in and in the plain one, and it is told never to ask for the password afterwards, so
+# nothing can leave the guest on that lock screen either way.
 defaults -currentHost write com.apple.screensaver idleTime -int 0
+defaults write com.apple.screensaver idleTime -int 0
 defaults -currentHost write com.apple.screensaver askForPassword -int 0
+defaults write com.apple.screensaver askForPassword -int 0
 sudo defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLock -bool true
 # Do not touch autoLoginUserScreenLocked: writing it to false stops automatic login altogether on
 # 26.7.3 (measured: the guest boots to the login window with no user session, so nothing can be

@@ -143,6 +143,7 @@ defaults write "$D/Library/Preferences/com.apple.SoftwareUpdate" AutomaticDownlo
 defaults write "$D/Library/Preferences/com.apple.TimeMachine" AutoBackup -bool false
 defaults write "$D/Library/Preferences/com.apple.TimeMachine" DoNotOfferNewDisksForBackup -bool true
 defaults write "$H/Library/Preferences/com.apple.screensaver" idleTime -int 0
+defaults write "$H/Library/Preferences/com.apple.screensaver" askForPassword -int 0
 defaults write "$D/Library/Preferences/com.apple.PowerManagement" "AC Power" -dict "Display Sleep Timer" -int 0 "System Sleep Timer" -int 0 "Disk Sleep Timer" -int 0
 defaults write "$H/Library/Preferences/com.apple.dock" autohide -bool true
 defaults write "$H/Library/Preferences/com.apple.dock" autohide-delay -float 86400
