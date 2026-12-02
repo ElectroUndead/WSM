@@ -21,4 +21,11 @@ inline int take_wheel_notches(float& remainder, float notches) {
     return whole;
 }
 
+// How many guest notches one Windows detent is worth. The guest's tablet turns every notch into a
+// scroll step of its own, and macOS accelerates a stream of them the way it accelerates a real
+// wheel: on a Tahoe guest three notches 8 ms apart move about 54 px, one native notch, while a
+// single lonely notch moves a single pixel. The count only works when the notches are spread out,
+// which is the streamer's job.
+inline constexpr int kNotchesPerDetent = 3;
+
 }  // namespace wsm::input
