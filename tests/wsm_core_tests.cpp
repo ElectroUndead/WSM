@@ -292,28 +292,27 @@ int main() {
 
     std::cout << "[test] 10. Rounded corner mask (radius detection, antialiased edge, squared windows)...\n";
     {
-        // A window of flat colour on a flat desktop, with the top-left and bottom-right corners
-        // rounded and the other two square, which is what a macOS sheet and a squared panel look
-        // like side by side.
+        // A window of flat colour on a flat desktop, with all four corners rounded the way macOS
+        // draws them.
         const int w = 160, h = 120;
         const uint8_t window[3] = {60, 70, 80};
         const uint8_t desktop[3] = {20, 30, 40};
-        auto fill = [&](std::vector<uint8_t>& px, bool round_tl, bool round_tr, bool round_bl, bool round_br) {
+        auto fill = [&](std::vector<uint8_t>& px, bool rounded) {
             px.assign(static_cast<size_t>(w) * h * 4, 0);
-            const bool round_[4] = {round_tl, round_tr, round_bl, round_br};
             const int r = 20;
             for (int y = 0; y < h; ++y) {
                 for (int x = 0; x < w; ++x) {
-                    // Distance from the nearest corner circle's centre, when that corner is round.
+                    // Distance from the nearest corner circle's centre.
                     double cover = 1.0;
-                    for (int c = 0; c < 4; ++c) {
-                        if (!round_[c]) continue;
-                        const int lx = (c & 1) ? w - 1 - x : x;
-                        const int ly = (c & 2) ? h - 1 - y : y;
-                        if (lx >= r || ly >= r) continue;
-                        const double dx = lx + 0.5 - r, dy = ly + 0.5 - r;
-                        const double d = std::sqrt(dx * dx + dy * dy);
-                        cover = std::min(cover, std::clamp(r - d + 0.5, 0.0, 1.0));
+                    if (rounded) {
+                        for (int c = 0; c < 4; ++c) {
+                            const int lx = (c & 1) ? w - 1 - x : x;
+                            const int ly = (c & 2) ? h - 1 - y : y;
+                            if (lx >= r || ly >= r) continue;
+                            const double dx = lx + 0.5 - r, dy = ly + 0.5 - r;
+                            const double d = std::sqrt(dx * dx + dy * dy);
+                            cover = std::min(cover, std::clamp(r - d + 0.5, 0.0, 1.0));
+                        }
                     }
                     uint8_t* p = px.data() + (static_cast<size_t>(y) * w + x) * 4;
                     for (int k = 0; k < 3; ++k) {
@@ -325,16 +324,12 @@ int main() {
         };
 
         std::vector<uint8_t> px;
-        fill(px, true, false, false, true);
+        fill(px, true);
         const auto stats = wsm::image::apply_rounded_corners(px.data(), w, h);
-        // Both rounded corners measured, the square ones left alone.
-        WSM_CHECK(stats.radius[0] >= 16 && stats.radius[0] <= 24);
-        WSM_CHECK(stats.radius[3] >= 16 && stats.radius[3] <= 24);
-        WSM_CHECK(stats.radius[1] == 0);
-        WSM_CHECK(stats.radius[2] == 0);
-        // One window has one shape: both rounded corners get the same radius even if they measured
-        // a pixel apart.
-        WSM_CHECK(stats.radius[0] == stats.radius[3]);
+        // Every corner measured, and they agree: one window is cut from one shape.
+        for (int c = 0; c < 4; ++c) WSM_CHECK(stats.radius[c] >= 16 && stats.radius[c] <= 24);
+        WSM_CHECK(stats.radius[0] == stats.radius[1] && stats.radius[1] == stats.radius[2] &&
+                  stats.radius[2] == stats.radius[3]);
         WSM_CHECK(stats.cleared > 0);
         WSM_CHECK(stats.blended > 0);
         auto alpha_at = [&](int x, int y) { return px[(static_cast<size_t>(y) * w + x) * 4 + 3]; };
@@ -342,6 +337,7 @@ int main() {
         WSM_CHECK(alpha_at(0, 0) == 0);
         WSM_CHECK(alpha_at(2, 2) == 0);
         WSM_CHECK(alpha_at(0, 10) == 0);
+        WSM_CHECK(alpha_at(w - 1, h - 1) == 0);
         // The edge is a gradient, not a staircase: somewhere along the diagonal the alpha is partial.
         bool partial = false;
         for (int t = 0; t < 24; ++t) partial |= alpha_at(t, t) > 8 && alpha_at(t, t) < 248;
@@ -356,20 +352,38 @@ int main() {
         WSM_CHECK(mid_x >= 0);
         const uint8_t* edge = px.data() + (static_cast<size_t>(mid_y) * w + mid_x) * 4;
         WSM_CHECK(std::abs(static_cast<int>(edge[0]) - static_cast<int>(window[0] * edge[3] / 255.0)) <= 3);
-        // Deep inside and at the square corners nothing changed: still opaque window.
+        // Deep inside nothing changed: still opaque window.
         WSM_CHECK(alpha_at(w / 2, h / 2) == 255);
-        WSM_CHECK(alpha_at(w - 1, 0) == 255);
-        WSM_CHECK(alpha_at(0, h - 1) == 255);
-        // A window with four square corners is left exactly as it came in.
+
+        // A window with no rounding at all, and no contrast against what is behind it, is left
+        // exactly as it came in: there is no edge to read and nothing worth cutting.
         std::vector<uint8_t> square;
-        fill(square, false, false, false, false);
+        fill(square, false);
         const std::vector<uint8_t> before = square;
         const auto square_stats = wsm::image::apply_rounded_corners(square.data(), w, h);
         WSM_CHECK(square_stats.radius[0] == 0 && square_stats.radius[3] == 0);
         WSM_CHECK(square == before);
+
+        // A corner that sits over another window of the same colour can't be read on its own, but
+        // it is still this window's corner: the radius the other corners measured gets used there.
+        std::vector<uint8_t> blocked;
+        fill(blocked, true);
+        for (int y = h - 26; y < h; ++y)
+            for (int x = w - 26; x < w; ++x) {
+                uint8_t* p = blocked.data() + (static_cast<size_t>(y) * w + x) * 4;
+                p[0] = window[0];
+                p[1] = window[1];
+                p[2] = window[2];
+            }
+        const auto blocked_stats = wsm::image::apply_rounded_corners(blocked.data(), w, h);
+        WSM_CHECK(blocked_stats.radius[3] >= 16 && blocked_stats.radius[3] <= 24);
+        WSM_CHECK(blocked_stats.radius[3] == blocked_stats.radius[0]);
+        WSM_CHECK(blocked[(static_cast<size_t>(h - 1) * w + w - 1) * 4 + 3] == 0);
     }
 
-    std::cout << "[test] 11. Wheel notches: one Windows detent is one macOS notch...\n";
+
+
+    std::cout << "[test] 11. Wheel detents add up instead of every event becoming a notch...\n";
     {
         // A whole detent is one notch, both ways: the old path sent three, which overshot.
         float rem = 0.0f;
