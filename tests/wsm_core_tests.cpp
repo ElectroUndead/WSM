@@ -224,6 +224,9 @@ int main() {
         WSM_CHECK(stats.radius[3] >= 16 && stats.radius[3] <= 24);
         WSM_CHECK(stats.radius[1] == 0);
         WSM_CHECK(stats.radius[2] == 0);
+        // One window has one shape: both rounded corners get the same radius even if they measured
+        // a pixel apart.
+        WSM_CHECK(stats.radius[0] == stats.radius[3]);
         WSM_CHECK(stats.cleared > 0);
         WSM_CHECK(stats.blended > 0);
         auto alpha_at = [&](int x, int y) { return px[(static_cast<size_t>(y) * w + x) * 4 + 3]; };

@@ -97,8 +97,20 @@ inline CornerStats apply_rounded_corners(std::uint8_t* px, int w, int h) {
     if (!px || w < 8 || h < 8) return stats;
     const int max_radius = std::min({kMaxCornerRadius, w / 3, h / 3});
     const double samples = kSamples * kSamples;
+    // Measure every corner first and give all four the same radius, since a window is cut from one
+    // shape: measuring a corner that sits over another window can be a couple of pixels out, and
+    // the median of the corners that read cleanly is more accurate than any single one.
+    int estimate[4] = {0, 0, 0, 0};
+    int radii[4] = {0, 0, 0, 0};
+    int count = 0;
     for (int c = 0; c < 4; ++c) {
-        const int r = detail::estimate_radius(px, w, h, c, max_radius);
+        estimate[c] = detail::estimate_radius(px, w, h, c, max_radius);
+        if (estimate[c] > 0) radii[count++] = estimate[c];
+    }
+    std::sort(radii, radii + count);
+    const int shared = count > 0 ? radii[count / 2] : 0;
+    for (int c = 0; c < 4; ++c) {
+        const int r = estimate[c] > 0 ? shared : 0;
         stats.radius[c] = r;
         if (r < 4) continue;  // square: its pixels are all window, nothing to cut
         const double centre = r;  // the corner circle's centre, in corner-local coordinates
