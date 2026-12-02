@@ -1238,15 +1238,31 @@ void WindowStreamer::input_loop() {
         }
         if (batch.empty()) continue;
         // Collapse runs of pointer moves (prefix 'M') to the last one; keep everything else in order.
+        // Wheel notches (prefix 'W') are pulled out and sent one at a time: everything that arrives
+        // in one report is collapsed by the guest's tablet into a single scroll step, so notches put
+        // in the same command scroll far less than the same notches spread out, which is exactly the
+        // stutter a wheel spin used to hit. Spaced delivery gives macOS the steady stream a real
+        // wheel produces, and its own acceleration does the rest.
         std::string events;
+        std::vector<std::string> notches;
         for (size_t i = 0; i < batch.size(); ++i) {
             const std::string& e = batch[i];
+            if (e[0] == 'W') { notches.push_back(e.substr(1)); continue; }
             if (e[0] == 'M' && i + 1 < batch.size() && batch[i + 1][0] == 'M') continue;
             if (!events.empty()) events += ",";
             events += (e[0] == 'M' || e[0] == 'E') ? e.substr(1) : e;
         }
         std::string resp;
-        qmp.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + events + "]}}", resp, 1000);
+        if (!events.empty()) {
+            qmp.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + events + "]}}", resp, 1000);
+        }
+        // A long spin must not queue up behind its own pacing, so the gap shrinks as the backlog grows.
+        const DWORD gap = notches.size() > 24 ? 2 : 8;
+        for (size_t i = 0; i < notches.size() && running_.load(); ++i) {
+            resp.clear();
+            qmp.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + notches[i] + "]}}", resp, 1000);
+            if (i + 1 < notches.size()) Sleep(gap);
+        }
     }
 }
 
@@ -1273,15 +1289,15 @@ bool WindowStreamer::on_scroll(const proto::InputScrollEvent& ev) {
     // A wheel message names the window, not a pointer position, so put the guest's pointer
     // there first: macOS scrolls whatever sits under it.
     queue_abs(g.x + ev.x, g.y + ev.y);
-    // One Windows notch is one macOS notch. Three per notch (the old path) is what made the
-    // wheel overshoot and jump; high-resolution wheels get their fractions carried over rather
-    // than each rounding up to a whole notch.
-    auto send = [this](int notches, const char* up, const char* down) {
-        if (notches == 0) return;
-        const char* b = notches > 0 ? up : down;
-        const int n = notches > 0 ? notches : -notches;
+    // One Windows notch is a detent, and each detent is worth a few guest notches (see
+    // wsm/wheel_scroll.hpp for why). Fractions from high-resolution wheels are carried over rather
+    // than every event rounding up to a whole detent.
+    auto send = [this](int detents, const char* up, const char* down) {
+        if (detents == 0) return;
+        const char* b = detents > 0 ? up : down;
+        const int n = (detents > 0 ? detents : -detents) * wsm::input::kNotchesPerDetent;
         for (int i = 0; i < n; ++i) {
-            queue_events(std::string("E{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"") + b +
+            queue_events(std::string("W{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"") + b +
                          "\"}},{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"" + b + "\"}}");
         }
     };

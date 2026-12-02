@@ -110,7 +110,10 @@ inline CornerStats apply_rounded_corners(std::uint8_t* px, int w, int h) {
     std::sort(radii, radii + count);
     const int shared = count > 0 ? radii[count / 2] : 0;
     for (int c = 0; c < 4; ++c) {
-        const int r = estimate[c] > 0 ? shared : 0;
+        // A corner that couldn't be read (it sat over another window, or over a background the same
+        // colour as the window) is still the same window's corner, so it gets the window's radius.
+        // Only a window nothing could be read from at all is left alone.
+        const int r = shared;
         stats.radius[c] = r;
         if (r < 4) continue;  // square: its pixels are all window, nothing to cut
         const double centre = r;  // the corner circle's centre, in corner-local coordinates
