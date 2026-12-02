@@ -3,6 +3,7 @@
 #include "wsm/compositor.hpp"
 #include "wsm/services.hpp"
 #include "wsm/app_registry.hpp"
+#include "wsm/crop_settle.hpp"
 #include "wsm/guest_bridge.hpp"
 #include "wsm/shell_integration.hpp"
 
@@ -180,6 +181,33 @@ int main() {
         WSM_CHECK(std::filesystem::file_size("F:\\WSM\\cache\\tmp\\test.ico") == 22 + 16);
     }
 
-    std::cout << "[test] ALL 8 CORE & INTEGRATION TESTS PASSED!\n";
+    std::cout << "[test] 9. Window crop settling (occlusion clean-copy gate)...\n";
+    {
+        // A crop is trusted only once its pixels have been identical for kQuietMs: the runtime
+        // paints a restack before the window list reports it, and baking a crop from that gap
+        // stores the app in front as this window's own pixels.
+        wsm::runtime::CropSettle s;
+        const uint8_t a[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        uint8_t b[16];
+        std::memcpy(b, a, sizeof(b));
+
+        WSM_CHECK(!s.observe(a, sizeof(a), 1000));                     // never trust the first sight
+        WSM_CHECK(!s.observe(b, sizeof(b), 1100));                     // pixels already led the list
+        WSM_CHECK(!s.observe(b, sizeof(b), 1000 + wsm::runtime::CropSettle::kQuietMs - 1));
+        WSM_CHECK(s.observe(b, sizeof(b), 1000 + wsm::runtime::CropSettle::kQuietMs));  // quiet long enough
+        WSM_CHECK(s.quiet(1000 + wsm::runtime::CropSettle::kQuietMs));
+
+        b[7] ^= 0xff;                                                   // a single pixel moves
+        WSM_CHECK(!s.observe(b, sizeof(b), 2000));                     // not trusted again
+        WSM_CHECK(!s.observe(b, sizeof(b), 2100));
+        WSM_CHECK(s.observe(b, sizeof(b), 2000 + wsm::runtime::CropSettle::kQuietMs));
+
+        // A new geometry (different buffer size) is a different crop, not a change of pixels.
+        const std::vector<uint8_t> wide(32, 7);
+        WSM_CHECK(!s.observe(wide.data(), wide.size(), 3000));
+        WSM_CHECK(s.observe(wide.data(), wide.size(), 3000 + wsm::runtime::CropSettle::kQuietMs));
+    }
+
+    std::cout << "[test] ALL 9 CORE & INTEGRATION TESTS PASSED!\n";
     return 0;
 }

@@ -1,4 +1,5 @@
 #include "wsm/window_streamer.hpp"
+#include "wsm/crop_settle.hpp"
 #include "wsm/setup_assistant.hpp"
 #include "wsm/ssh_private_key.hpp"
 #include "wsm/qmp_unix.hpp"
@@ -771,8 +772,12 @@ void WindowStreamer::apply_window_list(const std::string& list) {
         } else {
             GuestWin& g = it->second;
             bool moved = g.x != s.x || g.y != s.y || g.w != s.w || g.h != s.h;
+            const bool restacked = g.z != s.z;
             g.x = s.x; g.y = s.y; g.w = s.w; g.h = s.h; g.layer = s.layer; g.z = s.z;
-            if (moved) { g.last_hash = 0; g.changed_ms = now_ms(); sync_host_window(g); }
+            // A window that just moved or changed place in the stack is showing (or about to
+            // show) content its last frame doesn't have yet.
+            if (moved || restacked) { g.last_hash = 0; g.changed_ms = now_ms(); }
+            if (moved) sync_host_window(g);
         }
     }
 }
@@ -1019,6 +1024,7 @@ void WindowStreamer::capture_loop() {
     // Per window: pixels known to be its own (taken only while the stack was settled). Covered
     // parts are filled from here, so another app's pixels can never get stuck in a window.
     std::map<uint32_t, std::vector<uint8_t>> clean;
+    std::map<uint32_t, CropSettle> settle;            // when each window's crop last changed
     std::set<uint32_t> redo;                          // shown while unsettled: render again once settled
     uint8_t key[3] = {22, 20, 18};                   // BGR of the backdrop colour
     int64_t last_full = 0;
@@ -1032,6 +1038,7 @@ void WindowStreamer::capture_loop() {
         for (auto it = prev.begin(); it != prev.end();) it = alive(it->first) ? std::next(it) : prev.erase(it);
         for (auto it = prev_geom.begin(); it != prev_geom.end();) it = alive(it->first) ? std::next(it) : prev_geom.erase(it);
         for (auto it = clean.begin(); it != clean.end();) it = alive(it->first) ? std::next(it) : clean.erase(it);
+        for (auto it = settle.begin(); it != settle.end();) it = alive(it->first) ? std::next(it) : settle.erase(it);
         const bool settled = now_ms() - stack_changed_ms_.load() > 250;
         {
             std::lock_guard<std::mutex> lk(frame_mu_);
@@ -1106,6 +1113,7 @@ void WindowStreamer::capture_loop() {
         struct Out { uint32_t wid; int pw, ph, y0, y1; bool full; std::vector<uint8_t> px; };
         std::vector<Out> outs;
         for (const GuestWin& g : list) {
+            const int64_t now = now_ms();
             int px = static_cast<int>(g.x * sx), py = static_cast<int>(g.y * sy);
             int pw = static_cast<int>(g.w * sx), ph = static_cast<int>(g.h * sy);
             if (px < 0) { pw += px; px = 0; }
@@ -1115,7 +1123,7 @@ void WindowStreamer::capture_loop() {
             if (pw <= 0 || ph <= 0) continue;
             // While a window is moving inside the runtime, its reported bounds trail the pixels;
             // presenting then would show the wrong area (flicker). Wait until it settles.
-            if (now_ms() - g.changed_ms < 120) continue;
+            if (now - g.changed_ms < 120) continue;
             auto geom = std::make_tuple(px, py, pw, ph);
             bool geom_changed = prev_geom[g.wid] != geom;
             // Nothing changed inside this window: no work at all.
@@ -1180,8 +1188,17 @@ void WindowStreamer::capture_loop() {
                         else for (size_t i = 0; i < n; i += 4) std::memcpy(d + i, fill, 4);
                     }
             }
-            if (settled) clean[g.wid] = o.px;     // the stack is settled: these pixels are its own
+            // The runtime paints a window before it reports it (up to ~100 ms: see crop_settle.hpp),
+            // so a crop taken right after a restack still shows whatever is now in front of this
+            // window, in areas the cover rects above don't know about yet. Baking that would store
+            // another app's pixels as this window's own, and the mask paints them back for as long
+            // as it stays covered. Hence: only a crop that has stopped changing is trusted.
+            const bool own_pixels = settle[g.wid].observe(o.px.data(), o.px.size(), now);
+            if (settled && own_pixels) clean[g.wid] = o.px;   // these pixels are its own
             else if (auto ci = clean.find(g.wid); ci != clean.end() && ci->second.size() != o.px.size()) clean.erase(ci);
+            // Come back for the clean copy once the pixels settle (the crop is only refreshed
+            // when something in it changes, so nothing else would).
+            if (!settled || !own_pixels) redo.insert(g.wid);
             prev_geom[g.wid] = geom;
             outs.push_back(std::move(o));
         }
