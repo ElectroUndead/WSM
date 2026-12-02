@@ -1,5 +1,6 @@
 #include "wsm/window_streamer.hpp"
 #include "wsm/qmp_unix.hpp"
+#include "wsm/provisioner.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -232,7 +233,7 @@ WindowStreamer::WindowStreamer(compositor::RootlessCompositor& compositor, std::
 WindowStreamer::~WindowStreamer() { stop(); }
 
 std::string WindowStreamer::ssh_base() const {
-    return "C:\\Windows\\System32\\OpenSSH\\ssh.exe -i " + quote_arg(root_ + "\\runtime\\config\\guest\\id_ed25519") +
+    return "C:\\Windows\\System32\\OpenSSH\\ssh.exe -i " + quote_arg(wsm::runtime::ssh_private_key_path(root_)) +
            " -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
            " -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 wsm@127.0.0.1 ";
 }
@@ -284,7 +285,7 @@ int WindowStreamer::guest_exec(const std::string& command, std::string* out, uin
 
 int WindowStreamer::scp(const std::string& from, const std::string& to, uint32_t timeout_ms) const {
     std::string cmd = "C:\\Windows\\System32\\OpenSSH\\scp.exe -q -i " +
-                      quote_arg(root_ + "\\runtime\\config\\guest\\id_ed25519") +
+                      quote_arg(wsm::runtime::ssh_private_key_path(root_)) +
                       " -P 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL"
                       " -o LogLevel=ERROR -o ConnectTimeout=10 " + quote_arg(from) + " " + quote_arg(to);
     Proc p;
@@ -470,13 +471,9 @@ void WindowStreamer::prewarm_apps() {
 void WindowStreamer::start() {
     if (running_.exchange(true)) return;
     std::filesystem::create_directories(root_ + "\\cache\\tmp");
-    // Windows OpenSSH ignores a private key that other accounts can read.
-    {
-        std::string key = root_ + "\\runtime\\config\\guest\\id_ed25519";
-        std::string cmd = "icacls.exe " + quote_arg(key) + " /inheritance:r /grant:r \"%USERNAME%:F\"";
-        Proc p;
-        if (spawn("cmd.exe /c " + cmd, p)) { WaitForSingleObject(p.process, 10000); close_proc(p); }
-    }
+    // Windows OpenSSH ignores a private key that other accounts can read; this hands back a
+    // protected copy when the install drive can't hold permissions itself (exFAT).
+    wsm::runtime::ssh_private_key_path(root_);
     watch_thread_ = std::thread(&WindowStreamer::watch_loop, this);
     capture_thread_ = std::thread(&WindowStreamer::capture_loop, this);
     vnc_thread_ = std::thread(&WindowStreamer::vnc_loop, this);

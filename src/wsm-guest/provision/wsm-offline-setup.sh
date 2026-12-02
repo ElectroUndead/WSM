@@ -152,6 +152,16 @@ cat > "$D/Library/WSM/first-login-watchdog.sh" <<'EOF'
 i=0
 while [ $i -lt 240 ]; do
     if pgrep -x Finder >/dev/null 2>&1 && [ "$(stat -f %Su /dev/console)" = wsm ]; then break; fi
+    # Setup Assistant's per-user panes ("Update Mac Automatically", "How Do You Connect?",
+    # "Analytics", "Your Mac is Ready for FileVault") run in front of the desktop and swallow the
+    # first-run keys written above. The account already exists (Recovery created it), so end them:
+    # the desktop comes up and WSM's SSH check can see it. Never click through these panes instead:
+    # FileVault's primary button is "Turn On", and turning it on breaks the password-less auto-login.
+    if [ "$(stat -f %Su /dev/console)" = wsm ]; then
+        for pid in $(pgrep -f "/Setup Assistant.app/Contents/MacOS/Setup Assistant"); do
+            kill "$pid" 2>/dev/null
+        done
+    fi
     for pid in $(pgrep -f SettingsUAUPlugin.bundle/Contents/Resources/IndexSettings); do
         et=$(ps -o etime= -p "$pid" | tr -d ' ')
         case "$et" in *:*:*|[2-9]:*|1[0-9]:*) kill "$pid" ;; esac   # running > 2 minutes

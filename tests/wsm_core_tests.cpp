@@ -12,6 +12,7 @@
 #include <afunix.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <aclapi.h>
 
 #include <cassert>
 #include <cstring>
@@ -346,6 +347,72 @@ int main() {
         }
     }
 
-    std::cout << "[test] ALL 10 CORE & INTEGRATION TESTS PASSED!\n";
+    std::cout << "[test] 11. Provisioner first-sign-in wait policy (button pacing, deadline)...\n";
+    {
+        using wsm::runtime::evaluate_first_sign_in_tick;
+
+        int64_t last_button = -1000;   // nothing pressed yet
+        // macOS is slow on TCG: no button press during the first two minutes, no early give-up.
+        WSM_CHECK(!evaluate_first_sign_in_tick(0, last_button).press_button);
+        WSM_CHECK(!evaluate_first_sign_in_tick(0, last_button).give_up);
+        WSM_CHECK(!evaluate_first_sign_in_tick(100, last_button).press_button);
+        WSM_CHECK(!evaluate_first_sign_in_tick(119, last_button).give_up);
+        // From two minutes on the first-run button may be pressed once.
+        auto first = evaluate_first_sign_in_tick(120, last_button);
+        WSM_CHECK(first.press_button);
+        WSM_CHECK(!first.give_up);
+        last_button = 120;
+        // Not again within the pacing window, and only after it has elapsed.
+        WSM_CHECK(!evaluate_first_sign_in_tick(140, last_button).press_button);
+        WSM_CHECK(!evaluate_first_sign_in_tick(179, last_button).press_button);
+        WSM_CHECK(evaluate_first_sign_in_tick(180, last_button).press_button);
+        last_button = 180;
+        WSM_CHECK(!evaluate_first_sign_in_tick(181, last_button).press_button);
+        // Still waiting just before the deadline, gave up at it, and never press while giving up.
+        WSM_CHECK(!evaluate_first_sign_in_tick(1199, last_button).give_up);
+        auto last = evaluate_first_sign_in_tick(1200, last_button);
+        WSM_CHECK(last.give_up);
+        WSM_CHECK(!last.press_button);
+    }
+
+    std::cout << "[test] 12. Provisioner private-file ACL for the runtime SSH key...\n";
+    {
+        using wsm::runtime::restrict_private_file_acl;
+        const std::string f = "wsm_acl_test.txt";
+        { std::ofstream(f, std::ios::binary) << "PRIVATE KEY"; }
+        WSM_CHECK(restrict_private_file_acl(f));
+
+        PACL acl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        std::wstring wf(f.begin(), f.end());
+        WSM_CHECK(GetNamedSecurityInfoW(wf.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                        nullptr, nullptr, &acl, nullptr, &sd) == ERROR_SUCCESS);
+        ACL_SIZE_INFORMATION si{};
+        WSM_CHECK(GetAclInformation(acl, &si, sizeof(si), AclSizeInformation));
+        // Exactly one entry: this account. No Everyone, no inherited Users/Administrators.
+        WSM_CHECK(si.AceCount == 1);
+
+        HANDLE token = nullptr;
+        WSM_CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != 0);
+        DWORD size = 0;
+        GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+        std::vector<uint8_t> buf(size ? size : 1);
+        WSM_CHECK(GetTokenInformation(token, TokenUser, buf.data(), size, &size) != 0);
+        CloseHandle(token);
+        auto* me = reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid;
+
+        void* ace = nullptr;
+        WSM_CHECK(GetAce(acl, 0, &ace));
+        auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+        WSM_CHECK(allowed->Header.AceType == ACCESS_ALLOWED_ACE_TYPE);
+        WSM_CHECK(EqualSid(reinterpret_cast<PSID>(&allowed->SidStart), me));
+        // Full control, so WSM can rewrite the key file itself later. The ACL API maps the
+        // generic right to its file-specific equivalent when it stores the entry.
+        WSM_CHECK(allowed->Mask == GENERIC_ALL || allowed->Mask == FILE_ALL_ACCESS);
+        LocalFree(sd);
+        std::filesystem::remove(f);
+    }
+
+    std::cout << "[test] ALL 12 CORE & INTEGRATION TESTS PASSED!\n";
     return 0;
 }

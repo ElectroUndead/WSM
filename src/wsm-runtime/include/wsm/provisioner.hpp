@@ -76,6 +76,7 @@ private:
         std::string path_;
     };
     bool ssh_ok(uint32_t timeout_ms) const;
+    std::string ssh_key_path() const;   // a private copy when the install drive has no ACLs
     bool click_blue_button();       // Apple's first-run "Get Started"/"Continue", if on screen
 
     // helpers
@@ -124,5 +125,30 @@ FirstBootTickResult evaluate_first_boot_tick(FirstBootWaitState& state,
                                              uint64_t disk_bytes,
                                              double screen_lit_fraction,
                                              bool screen_checked);
+
+// Wait policy for the first sign-in after the recovery step: how long WSM keeps trying before
+// it gives up, and when it may press Apple's first-run button (panes only appear while AutoLogin
+// runs, so the first press is late, and repeats are spaced out).
+constexpr int64_t kFirstSignInWaitSeconds = 20 * 60;
+constexpr int64_t kFirstSignInButtonFirstSeconds = 120;
+constexpr int64_t kFirstSignInButtonRepeatSeconds = 60;
+
+struct FirstSignInTick {
+    bool press_button = false;
+    bool give_up = false;
+};
+
+FirstSignInTick evaluate_first_sign_in_tick(int64_t elapsed_s, int64_t last_button_s);
+
+// Gives this account - and only this account - full control of a file, dropping inherited
+// entries. OpenSSH refuses to use a private key anyone else can read, and resolving the account
+// by name is unreliable (a PC named like the account makes icacls read a machine domain and leave
+// an empty DACL, which means everyone has full control).
+bool restrict_private_file_acl(const std::string& path);
+
+// Where the client's SSH key actually lives: the key setup wrote, or a protected copy on the
+// profile volume when the install drive can't store permissions (exFAT). Every SSH client in the
+// runtime has to sign in with the same file, or OpenSSH silently ignores the key.
+std::string ssh_private_key_path(const std::string& root);
 
 } // namespace wsm::runtime
