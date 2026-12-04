@@ -104,7 +104,9 @@ int main() {
     for (const auto& s : screens) {
         std::ifstream f(fs::path(WSM_TEST_FIXTURE_DIR) / s.file, std::ios::binary);
         std::string magic; int width=0, height=0, max=0;
-        f >> magic >> width >> height >> max; f.get();
+        f >> magic >> width >> height >> max;
+        // Fixture headers may end with CRLF; consume the whole line ending so pixels start at the first byte.
+        if (f.get() == '\r') f.get();
         CHECK(f && magic == "P6" && width == 160 && height == 90 && max == 255);
         std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 3);
         f.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
@@ -126,7 +128,8 @@ int main() {
     {
         auto load_screen = [](const char* name) {
             std::ifstream f(fs::path(WSM_TEST_FIXTURE_DIR) / name, std::ios::binary);
-            std::string magic; int w = 0, h = 0, max = 0; f >> magic >> w >> h >> max; f.get();
+            std::string magic; int w = 0, h = 0, max = 0; f >> magic >> w >> h >> max;
+            if (f.get() == '\r') f.get();
             std::vector<uint8_t> p(static_cast<size_t>(w) * h * 3);
             f.read(reinterpret_cast<char*>(p.data()), static_cast<std::streamsize>(p.size()));
             return p;
@@ -246,7 +249,8 @@ int main() {
         for (const auto& s : screens) {
             std::ifstream f(fs::path(full_dir) / s.file, std::ios::binary);
             std::string magic; int w = 0, h = 0, max = 0;
-            f >> magic >> w >> h >> max; f.get();
+            f >> magic >> w >> h >> max;
+            if (f.get() == '\r') f.get();
             CHECK(f && magic == "P6" && w == 960 && h == 540 && max == 255);
             std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 3);
             f.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
